@@ -1,4 +1,6 @@
+import AuthenticationServices
 import AVFoundation
+import PhotosUI
 import SwiftUI
 import UIKit
 import WidgetKit
@@ -6,22 +8,30 @@ import WidgetKit
 struct FriendsSheet: View {
     @Environment(FriendStore.self) private var friends
     @Environment(WalkStore.self) private var store
+    @Environment(AccountStore.self) private var account
     @Environment(\.dismiss) private var dismiss
     @State private var entering = false
     @State private var typed = ""
     @State private var scanning = false
     @State private var busy = false
-    @State private var confirmingReset = false
     @State private var copied = false
     @State private var copyTask: Task<Void, Never>?
     @State private var tap = FriendTap()
+    @State private var showCode = false
+    @State private var goal = StepGoal.load()
+    @State private var editingGoal = false
+    @State private var photoItem: PhotosPickerItem?
+    @State private var signInError: String?
     @AppStorage("steps.addByProximity") private var addByProximity = false
 
     var body: some View {
-        NavigationStack {
+        ZStack {
+            NavigationStack {
             ScrollView {
                 VStack(spacing: 22) {
-                    codeCard
+                    profileSection
+                    goalButton
+                    showCodeButton
                     addButtons
                     if entering {
                         enterRow
@@ -37,32 +47,32 @@ struct FriendsSheet: View {
                 .padding(24)
             }
             .background(Color.black)
-            .navigationTitle("Friends")
+            .navigationTitle("Account")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Reset code") { confirmingReset = true }
-                        .tint(.white)
-                }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done") { dismiss() }
                         .tint(.white)
                 }
             }
-            .confirmationDialog("Reset your code?", isPresented: $confirmingReset, titleVisibility: .visible) {
-                Button("Reset code", role: .destructive) {
-                    Task {
-                        await friends.resetCode()
-                        if let day = store.day { friends.publishNow(day) }
-                        beginTap()
-                    }
-                }
-                Button("Cancel", role: .cancel) {}
-            } message: {
-                Text("This phone disconnects. The old code, steps, and friendships stay in iCloud.")
+            }
+            if showCode {
+                codeOverlay
+                    .transition(.opacity)
             }
         }
+        .animation(.easeInOut(duration: 0.2), value: showCode)
         .preferredColorScheme(.dark)
+        .sheet(isPresented: $editingGoal) {
+            GoalEditSheet(goal: goal) { value in
+                goal = StepGoal.save(value)
+                Task { await shareGoal() }
+            }
+        }
+        .onChange(of: photoItem) { _, item in
+            guard let item else { return }
+            Task { await applyPhoto(item) }
+        }
         .onAppear { beginTap() }
         .onDisappear {
             tap.stop()
@@ -77,38 +87,162 @@ struct FriendsSheet: View {
         }
     }
 
-    private var codeCard: some View {
+    private var profileSection: some View {
         VStack(spacing: 14) {
-            if let image = FriendCodeImage.make(friends.code) {
-                Image(uiImage: image)
-                    .interpolation(.none)
-                    .resizable()
-                    .scaledToFit()
-                    .frame(width: 220, height: 220)
-                    .padding(12)
-                    .background(Color.white)
-                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+            if account.isSignedIn {
+                let photo = account.photo
+                let avatarName = account.name.isEmpty ? friends.displayName : account.name
+                PhotosPicker(selection: $photoItem, matching: .images) {
+                    FaceAvatar(image: photo, name: avatarName, size: 96)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(account.photo == nil ? "Add photo" : "Change photo")
+                TextField("Your name", text: Bindable(account).name)
+                    .font(.system(size: 22, weight: .semibold))
+                    .multilineTextAlignment(.center)
+                    .textInputAutocapitalization(.words)
+                    .padding(.vertical, 10)
+                    .padding(.horizontal, 14)
+                    .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .foregroundStyle(.white)
+                if !account.email.isEmpty {
+                    Text(account.email)
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(Color.white.opacity(0.45))
+                }
+                if !friends.profileShared {
+                    Text("Couldn’t share your profile to iCloud yet.")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(Color.white.opacity(0.55))
+                        .multilineTextAlignment(.center)
+                }
+                Button("Sign out") {
+                    Task {
+                        await friends.unpublishAccount()
+                        account.signOut()
+                    }
+                }
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(Color.white.opacity(0.7))
+            } else {
+                Text("Sign in to add your name and photo.")
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(Color.white.opacity(0.55))
+                    .multilineTextAlignment(.center)
+                SignInWithAppleButton(.signIn) { request in
+                    request.requestedScopes = [.fullName, .email]
+                } onCompletion: { result in
+                    switch result {
+                    case .success(let authorization):
+                        guard let credential = authorization.credential as? ASAuthorizationAppleIDCredential else { return }
+                        account.signIn(credential, friendName: friends.displayName)
+                        if friends.displayName.isEmpty || FriendCode.normalize(friends.displayName) != nil {
+                            friends.displayName = account.name
+                        }
+                        signInError = nil
+                    case .failure(let error):
+                        if let authError = error as? ASAuthorizationError, authError.code == .canceled { return }
+                        signInError = "Couldn’t sign in."
+                    }
+                }
+                .signInWithAppleButtonStyle(.white)
+                .frame(maxWidth: .infinity)
+                .frame(height: 48)
+                if let signInError {
+                    Text(signInError)
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(Color.white.opacity(0.7))
+                }
             }
-            Text(friends.code)
-                .font(.system(size: 28, weight: .semibold, design: .monospaced))
-                .tracking(4)
-                .foregroundStyle(.white)
-                .contentShape(Rectangle())
-                .onTapGesture { copyCode() }
-                .accessibilityAddTraits(.isButton)
-                .accessibilityHint("Copies your code")
-            Text(copied ? "Copied" : " ")
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(Color.white.opacity(copied ? 0.7 : 0))
-            TextField("Name friends see", text: Bindable(friends).displayName)
-                .font(.system(size: 16, weight: .medium))
-                .multilineTextAlignment(.center)
-                .textInputAutocapitalization(.words)
-                .padding(.vertical, 10)
-                .padding(.horizontal, 14)
-                .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .foregroundStyle(.white)
         }
+    }
+
+    private var goalButton: some View {
+        Button {
+            editingGoal = true
+        } label: {
+            Text("Walking goal  \(StepGoal.label(goal))")
+                .frame(maxWidth: .infinity)
+        }
+        .buttonStyle(.bordered)
+        .tint(.white)
+        .accessibilityLabel("Edit walking goal, \(StepGoal.label(goal))")
+    }
+
+    private func shareGoal() async {
+        guard account.isSignedIn, let userID = account.userID else { return }
+        let days = store.usingSample
+            ? []
+            : await WeekSteps.fetch(countAll: StepSource.countsAll(), todaySteps: store.day?.stats.steps)
+        await friends.publishAccount(
+            name: account.name,
+            email: account.email,
+            userID: userID,
+            goal: goal,
+            days: days,
+            photoData: nil
+        )
+    }
+
+    private var showCodeButton: some View {
+        Button {
+            showCode = true
+        } label: {
+            Label("Show code", systemImage: "qrcode")
+                .frame(maxWidth: .infinity)
+        }
+        .buttonStyle(.bordered)
+        .tint(.white)
+    }
+
+    private var codeOverlay: some View {
+        ZStack {
+            Color.black.opacity(0.84)
+                .ignoresSafeArea()
+                .onTapGesture { showCode = false }
+            VStack(spacing: 16) {
+                Text("Show this to a friend")
+                    .font(.system(size: 22, weight: .semibold))
+                    .multilineTextAlignment(.center)
+                Text("Have them open Steps and scan this code to add you.")
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(Color.white.opacity(0.7))
+                    .multilineTextAlignment(.center)
+                if let image = FriendCodeImage.make(friends.code) {
+                    Image(uiImage: image)
+                        .interpolation(.none)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: 220, height: 220)
+                        .padding(12)
+                        .background(Color.white)
+                        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                }
+                Text(friends.code)
+                    .font(.system(size: 28, weight: .semibold, design: .monospaced))
+                    .tracking(4)
+                    .contentShape(Rectangle())
+                    .onTapGesture { copyCode() }
+                    .accessibilityAddTraits(.isButton)
+                    .accessibilityHint("Copies your code")
+                Text(copied ? "Copied" : " ")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(Color.white.opacity(copied ? 0.7 : 0))
+                Button("Done") { showCode = false }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.white)
+                    .foregroundStyle(.black)
+            }
+            .padding(28)
+            .foregroundStyle(.white)
+        }
+    }
+
+    private func applyPhoto(_ item: PhotosPickerItem) async {
+        defer { photoItem = nil }
+        guard let data = try? await item.loadTransferable(type: Data.self),
+              let image = UIImage(data: data) else { return }
+        account.setPhoto(image)
     }
 
     private var proximityToggle: some View {
@@ -460,5 +594,59 @@ private struct ContrastSwitch: UIViewRepresentable {
             parent.isOn = sender.isOn
             sender.thumbTintColor = sender.isOn ? .black : .white
         }
+    }
+}
+
+private struct GoalEditSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var text: String
+    @FocusState private var focused: Bool
+    var onSave: (Int) -> Void
+
+    init(goal: Int, onSave: @escaping (Int) -> Void) {
+        _text = State(initialValue: String(goal))
+        self.onSave = onSave
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 12) {
+                TextField("20000", text: $text)
+                    .keyboardType(.numberPad)
+                    .font(.system(size: 48, weight: .thin))
+                    .multilineTextAlignment(.center)
+                    .foregroundStyle(.white)
+                    .focused($focused)
+                    .onChange(of: text) { _, newValue in
+                        let digits = String(newValue.filter(\.isNumber).prefix(6))
+                        if digits != newValue { text = digits }
+                    }
+                Text("steps a day")
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(Color.white.opacity(0.55))
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Color.black)
+            .navigationTitle("Goal")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                        .tint(.white)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") {
+                        if let value = Int(text), value > 0 {
+                            onSave(value)
+                        }
+                        dismiss()
+                    }
+                    .tint(.white)
+                }
+            }
+        }
+        .preferredColorScheme(.dark)
+        .presentationDetents([.medium])
+        .onAppear { focused = true }
     }
 }

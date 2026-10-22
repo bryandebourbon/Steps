@@ -32,6 +32,7 @@ private struct FriendDayCache: Codable {
 }
 
 private struct WidgetFriendSnapshot: Codable {
+    var code: String
     var name: String
     var colorIndex: Int
     var offsets: [TimeInterval]
@@ -93,6 +94,11 @@ final class FriendStore {
     private var cloudChain: Task<Bool, Never>?
     private var lastUpload = Date.distantPast
     private var lastPayload = ""
+    private(set) var memberPhotos: [String: UIImage] = [:]
+    private(set) var profileShared = true
+    private var directoryCache: [MemberProfile] = []
+    private var directoryCachedAt = Date.distantPast
+    private var photoMisses = Set<String>()
 
     private static let nameKey = "steps.friendName"
     private static let codeKey = "steps.friendCode"
@@ -122,6 +128,7 @@ final class FriendStore {
            let decoded = try? JSONDecoder().decode([SavedFriend].self, from: data) {
             saved = Array(decoded.prefix(Self.friendLimit))
             reloadSavedFriends()
+            publishWidgetFriends()
         }
         ubiquityObserver = NotificationCenter.default.addObserver(
             forName: NSUbiquitousKeyValueStore.didChangeExternallyNotification,
@@ -239,6 +246,7 @@ final class FriendStore {
         guard identityReady else { return }
         if let cloudChain { _ = await cloudChain.value }
         let previous = code
+        await deleteAccount(code: previous)
         var made = previous
         repeat {
             made = String((0..<6).map { _ in Self.alphabet.randomElement()! })
@@ -504,9 +512,12 @@ final class FriendStore {
                 name = (record["name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? friend.name
                 if let encoded = record["samples"] as? String, let friendDay = record["day"] as? String {
                     let zone = (record["zone"] as? String).flatMap(TimeZone.init(identifier:))
-                    samples = Self.decode(encoded, friendDay: friendDay, zone: zone, viewerStart: dayStart)
+                    let decoded = Self.decode(encoded, friendDay: friendDay, zone: zone, viewerStart: dayStart)
+                    let incoming = decoded.last?.steps ?? 0
+                    let held = previous.last?.steps ?? 0
+                    samples = !decoded.isEmpty && incoming >= held ? decoded : previous
                 } else {
-                    samples = []
+                    samples = previous
                 }
                 if let index = saved.firstIndex(where: { $0.code == friend.code }), saved[index].name != name {
                     saved[index].name = name
@@ -559,6 +570,7 @@ final class FriendStore {
         let start = Calendar.current.startOfDay(for: Date())
         let payload = friends.map { friend in
             WidgetFriendSnapshot(
+                code: friend.id,
                 name: friend.name,
                 colorIndex: friend.colorIndex,
                 offsets: friend.samples.map { $0.date.timeIntervalSince(start) },
@@ -600,16 +612,25 @@ final class FriendStore {
         let now = Date()
         if !force, payload == lastPayload, now.timeIntervalSince(lastUpload) < 45 { return }
         let savedPayload = payload
+        let todayKey = Self.dayKey(day.startOfDay)
+        let incoming = day.stats.steps
         let saved = await performCloud { record, created in
+            if !created,
+               (record["day"] as? String) == todayKey,
+               let existing = Self.storedSteps(record),
+               existing > incoming {
+                return false
+            }
             if created {
                 let visible = self.displayName.isEmpty ? self.code : self.displayName
                 record["name"] = visible as NSString
             }
             record["code"] = self.code as NSString
             record["zone"] = TimeZone.current.identifier as NSString
-            record["day"] = Self.dayKey(day.startOfDay) as NSString
-            record["samples"] = savedPayload as NSString
-            record["steps"] = NSNumber(value: day.stats.steps)
+            record["day"] = todayKey as NSString
+            let profile = WeekSteps.AccountBlob.payload(from: record["samples"] as? String)
+            record["samples"] = WeekSteps.AccountBlob.compose(steps: savedPayload, payload: profile) as NSString
+            record["steps"] = NSNumber(value: incoming)
             return true
         }
         if saved {
@@ -868,6 +889,165 @@ final class FriendStore {
             defaults.set(data, forKey: Self.savedKey)
         }
         pushIdentityToICloud()
+    }
+
+    private static func storedSteps(_ record: CKRecord) -> Int? {
+        if let number = record["steps"] as? NSNumber { return number.intValue }
+        if let value = record["steps"] as? Int { return value }
+        return nil
+    }
+
+    func publishAccount(
+        name: String,
+        email: String,
+        userID: String,
+        goal: Int,
+        days: [DaySteps],
+        photoData: Data?
+    ) async {
+        await ensureIdentity()
+        guard identityReady, FriendCode.normalize(code) != nil else {
+            profileShared = false
+            return
+        }
+        let week = days.isEmpty ? nil : WeekSteps.encode(days)
+        let cloudPhoto = photoData.flatMap { data in
+            UIImage(data: data).flatMap { AccountPhoto.cloudJPEG(from: $0) }
+        }
+        let saved = await performCloud { record, created in
+            var meta = WeekSteps.AccountBlob.payload(from: record["samples"] as? String)
+                ?? WeekSteps.AccountBlob.Payload()
+            meta.email = email
+            meta.userID = userID
+            meta.goal = goal
+            if let week {
+                meta.week = week
+            }
+            if let cloudPhoto {
+                meta.photo = cloudPhoto
+            }
+            let steps = WeekSteps.AccountBlob.steps(from: record["samples"] as? String)
+            record["samples"] = WeekSteps.AccountBlob.compose(steps: steps, payload: meta) as NSString
+            let visible = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !visible.isEmpty {
+                record["name"] = visible as NSString
+            }
+            if created {
+                record["zone"] = TimeZone.current.identifier as NSString
+                record["day"] = Self.dayKey(Calendar.current.startOfDay(for: Date())) as NSString
+                record["steps"] = NSNumber(value: 0)
+            }
+            return true
+        }
+        profileShared = saved
+        if saved {
+            directoryCachedAt = .distantPast
+        }
+    }
+
+    func unpublishAccount() async {
+        await deleteAccount(code: code)
+        profileShared = true
+    }
+
+    func memberDirectory() async -> MemberDirectory {
+        if !directoryCache.isEmpty, Date().timeIntervalSince(directoryCachedAt) < 20 {
+            return MemberDirectory(members: directoryCache, failed: false)
+        }
+        guard let records = await fetchAccounts() else {
+            if !directoryCache.isEmpty {
+                return MemberDirectory(members: directoryCache, failed: false)
+            }
+            return MemberDirectory(members: [], failed: true)
+        }
+        photoMisses.removeAll()
+        let members = records.compactMap { record -> MemberProfile? in
+            let meta = WeekSteps.AccountBlob.payload(from: record["samples"] as? String)
+            let recordName = record.recordID.recordName
+            guard let code = FriendCode.normalize(record["code"] as? String ?? "")
+                ?? FriendCode.normalize(recordName) else { return nil }
+            let rawName = (record["name"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let week: String
+            if let stored = meta?.week, !stored.isEmpty {
+                week = stored
+            } else if let day = record["day"] as? String, let steps = Self.storedSteps(record), steps > 0 {
+                week = "\(day):\(steps)"
+            } else {
+                week = ""
+            }
+            let profile = MemberProfile.from(
+                recordName: recordName,
+                fields: AccountFields(
+                    name: rawName.isEmpty ? code : rawName,
+                    email: meta?.email ?? "",
+                    code: code,
+                    goal: meta?.goal ?? 0,
+                    week: week
+                )
+            )
+            if let profile, let data = meta?.photo, let image = UIImage(data: data) {
+                memberPhotos[profile.recordName] = image
+            } else if let profile {
+                photoMisses.insert(profile.recordName)
+            }
+            return profile
+        }
+        directoryCache = members
+        directoryCachedAt = Date()
+        return MemberDirectory(members: members, failed: false)
+    }
+
+    func loadMemberPhoto(recordName: String) async {
+        guard memberPhotos[recordName] == nil, !photoMisses.contains(recordName) else { return }
+        guard let record = try? await container.publicCloudDatabase.record(for: CKRecord.ID(recordName: recordName)),
+              let data = WeekSteps.AccountBlob.payload(from: record["samples"] as? String)?.photo,
+              let image = UIImage(data: data) else {
+            photoMisses.insert(recordName)
+            return
+        }
+        memberPhotos[recordName] = image
+    }
+
+    private func deleteAccount(code: String) async {
+        guard FriendCode.normalize(code) != nil, code == self.code else { return }
+        _ = await performCloud { record, created in
+            guard !created else { return false }
+            let steps = WeekSteps.AccountBlob.steps(from: record["samples"] as? String)
+            record["samples"] = steps as NSString
+            return true
+        }
+        directoryCachedAt = .distantPast
+    }
+
+    private func fetchAccounts() async -> [CKRecord]? {
+        let database = container.publicCloudDatabase
+        let query = CKQuery(recordType: "Walker", predicate: NSPredicate(value: true))
+        var records: [CKRecord] = []
+        do {
+            var cursor: CKQueryOperation.Cursor?
+            var first = true
+            while records.count < 400 {
+                let page: (matchResults: [(CKRecord.ID, Result<CKRecord, Error>)], queryCursor: CKQueryOperation.Cursor?)
+                if first {
+                    page = try await database.records(matching: query, resultsLimit: 100)
+                    first = false
+                } else if let cursor {
+                    page = try await database.records(continuingMatchFrom: cursor, resultsLimit: 100)
+                } else {
+                    break
+                }
+                for (_, result) in page.matchResults {
+                    if case .success(let record) = result {
+                        records.append(record)
+                    }
+                }
+                cursor = page.queryCursor
+                if cursor == nil { break }
+            }
+            return records
+        } catch {
+            return nil
+        }
     }
 
     private static func dayKey(_ start: Date) -> String {

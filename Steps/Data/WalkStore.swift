@@ -12,6 +12,8 @@ final class WalkStore {
     var usingSample = false
 
     @ObservationIgnored private let pedometer = PedometerService()
+    @ObservationIgnored private let health = HealthKitService()
+    @ObservationIgnored private var healthRefresh: Task<Void, Never>?
     @ObservationIgnored private var liveTotals: LiveTotals?
     @ObservationIgnored private var healthTimeline: [(date: Date, steps: Double)] = []
     @ObservationIgnored private var liveDay: WalkDay?
@@ -43,6 +45,16 @@ final class WalkStore {
 
     var isScrubbing: Bool {
         scrubDate != nil
+    }
+
+    /// The usual pace, shifted onto another calendar day so a past chart can draw it.
+    func averageCurve(on day: Date) -> [AverageSample] {
+        let today = Calendar.current.startOfDay(for: Date())
+        let target = Calendar.current.startOfDay(for: day)
+        let shift = target.timeIntervalSince(today)
+        return weeklyAverage.map {
+            AverageSample(id: $0.id, date: $0.date.addingTimeInterval(shift), steps: $0.steps)
+        }
     }
 
     func load() async {
@@ -86,6 +98,10 @@ final class WalkStore {
 
     func retry() async {
         await load()
+    }
+
+    func applyStepSource() async {
+        await refreshTodayFromSensors(showLoadingIfEmpty: false)
     }
 
     func flushToDisk() {
@@ -415,8 +431,23 @@ final class WalkStore {
             guard let self else { return }
             self.rollToTodayIfNeeded()
             guard Calendar.current.isDateInToday(Date()) else { return }
+            if StepSource.countsAll() {
+                self.scheduleHealthRefresh()
+                return
+            }
+            guard totals.steps >= (self.liveTotals?.steps ?? 0) else { return }
             self.liveTotals = totals
             self.rebuildLiveDay()
+        }
+    }
+
+    private func scheduleHealthRefresh() {
+        guard healthRefresh == nil else { return }
+        healthRefresh = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 20_000_000_000)
+            healthRefresh = nil
+            guard !Task.isCancelled, StepSource.countsAll() else { return }
+            await refreshTodayFromSensors(showLoadingIfEmpty: false)
         }
     }
 
@@ -425,18 +456,31 @@ final class WalkStore {
         let start = Calendar.current.startOfDay(for: Date())
         loadCachedWeeklyAverage(start)
 
-        if PedometerService.isAvailable {
-            if let fresh = await pedometer.query(from: start, to: Date()) {
+        let countAll = StepSource.countsAll()
+        let held = liveTotals?.steps ?? 0
+        if countAll {
+            _ = await health.requestReadAccess()
+            let fresh = await health.totals(from: start, to: Date())
+            let phone = fresh == nil && held == 0
+                ? await pedometer.query(from: start, to: Date())
+                : nil
+            if let next = fresh ?? phone, next.steps >= held {
+                liveTotals = next
+                let samples = await health.stepTimeline(from: start, to: Date())
+                if !samples.isEmpty {
+                    healthTimeline = samples
+                } else if held == 0, PedometerService.isAvailable {
+                    let buckets = await pedometer.stepBuckets(from: start, to: Date())
+                    if !buckets.isEmpty { healthTimeline = buckets }
+                }
+            }
+        } else if PedometerService.isAvailable {
+            if let fresh = await pedometer.query(from: start, to: Date()), fresh.steps >= held {
                 liveTotals = fresh
-            }
-            if !usingSample {
-                applyLiveDay()
-            }
-            let buckets = await pedometer.stepBuckets(from: start, to: Date())
-            if !buckets.isEmpty {
-                healthTimeline = buckets
+                healthTimeline = await pedometer.stepBuckets(from: start, to: Date())
             }
         }
+        guard StepSource.countsAll() == countAll else { return }
         if !usingSample {
             applyLiveDay()
         } else if showLoadingIfEmpty, day == nil {

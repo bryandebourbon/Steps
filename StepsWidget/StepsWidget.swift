@@ -1,4 +1,8 @@
+import AppIntents
 import Charts
+import CloudKit
+import CoreMotion
+import HealthKit
 import SwiftUI
 import UIKit
 import WidgetKit
@@ -37,6 +41,7 @@ private struct StepsEntry: TimelineEntry {
     var friends: [WidgetFriend] = []
     var goal: Int = 20_000
     var userName: String = ""
+    var stepsOnBottom: Bool = false
     var needsHealthAccess: Bool
 
     var dayStart: Date {
@@ -48,38 +53,49 @@ private struct StepsEntry: TimelineEntry {
     }
 }
 
-private struct StepsProvider: TimelineProvider {
+struct StepsWidgetConfig: WidgetConfigurationIntent {
+    static var title: LocalizedStringResource = "Steps"
+    static var description = IntentDescription("Today’s steps, with friends behind your line.")
+
+    @Parameter(title: "Steps on the bottom", default: false)
+    var stepsOnBottom: Bool
+}
+
+private struct StepsProvider: AppIntentTimelineProvider {
     func placeholder(in context: Context) -> StepsEntry {
         StepsEntry.preview
     }
 
-    func getSnapshot(in context: Context, completion: @escaping (StepsEntry) -> Void) {
+    func snapshot(for configuration: StepsWidgetConfig, in context: Context) async -> StepsEntry {
         if context.isPreview {
-            completion(.preview)
-            return
+            var preview = StepsEntry.preview
+            preview.stepsOnBottom = configuration.stepsOnBottom
+            return preview
         }
-        Task {
-            completion(await StepsLoader.load())
-        }
+        return await entry(configuration)
     }
 
-    func getTimeline(in context: Context, completion: @escaping (Timeline<StepsEntry>) -> Void) {
-        Task {
-            let base = await StepsLoader.load()
-            let now = Date()
-            let entries = (0..<60).map { minute in
-                var entry = base
-                entry.date = now.addingTimeInterval(Double(minute) * 60)
-                return entry
-            }
-            completion(Timeline(entries: entries, policy: .after(now.addingTimeInterval(60 * 60))))
+    func timeline(for configuration: StepsWidgetConfig, in context: Context) async -> Timeline<StepsEntry> {
+        let base = await entry(configuration)
+        let now = Date()
+        let entries = (0..<60).map { minute in
+            var entry = base
+            entry.date = now.addingTimeInterval(Double(minute) * 60)
+            return entry
         }
+        return Timeline(entries: entries, policy: .after(now.addingTimeInterval(60 * 60)))
+    }
+
+    private func entry(_ configuration: StepsWidgetConfig) async -> StepsEntry {
+        var entry = await StepsLoader.load()
+        entry.stepsOnBottom = configuration.stepsOnBottom
+        return entry
     }
 }
 
 struct StepsChartWidget: Widget {
     var body: some WidgetConfiguration {
-        StaticConfiguration(kind: StepsChartWidget.kind, provider: StepsProvider()) { entry in
+        AppIntentConfiguration(kind: StepsChartWidget.kind, intent: StepsWidgetConfig.self, provider: StepsProvider()) { entry in
             StepsChartWidgetView(entry: entry)
         }
         .configurationDisplayName("Steps")
@@ -142,12 +158,18 @@ private struct StepsChartWidgetView: View {
         GeometryReader { geo in
             let wide = geo.size.width > geo.size.height * 1.25
             let pad = max(10, min(geo.size.width, geo.size.height) * 0.07)
+            let onBottom = entry.stepsOnBottom
             Group {
-                if wide {
+                if wide, !onBottom {
                     HStack(alignment: .center, spacing: pad) {
                         summary(in: geo.size, stacked: false)
                             .frame(width: min(geo.size.width * 0.36, 180))
                         graph(in: geo.size)
+                    }
+                } else if onBottom {
+                    VStack(alignment: .leading, spacing: pad * 0.45) {
+                        graph(in: geo.size)
+                        summary(in: geo.size, stacked: true)
                     }
                 } else {
                     VStack(alignment: .leading, spacing: pad * 0.45) {
@@ -158,6 +180,19 @@ private struct StepsChartWidgetView: View {
             }
             .padding(pad)
             .frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)
+            .overlay(alignment: .topTrailing) {
+                Button(intent: RefreshStepsIntent()) {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(Color.white.opacity(0.9))
+                        .padding(8)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .padding(.top, 4)
+                .padding(.trailing, 4)
+                .accessibilityLabel("Refresh")
+            }
         }
     }
 
@@ -183,6 +218,7 @@ private struct StepsChartWidgetView: View {
                     .foregroundStyle(Color.white.opacity(0.7))
             }
         }
+        .padding(.trailing, stacked && !entry.stepsOnBottom ? 22 : 0)
         .frame(maxWidth: .infinity, alignment: stacked ? .leading : .center)
     }
 
@@ -313,11 +349,46 @@ private struct StepsChartWidgetView: View {
                             y: y
                         )
                     }
+                    stepLine(proxy: proxy, plot: plot, samples: entry.points, color: .white, width: max(2, size.width / 140))
+                        .zIndex(2)
+                    nowLine(proxy: proxy, plot: plot, at: now)
+                        .zIndex(2)
                 }
             }
             .allowsHitTesting(false)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func stepLine(proxy: ChartProxy, plot: CGRect, samples: [StepSample], color: Color, width: CGFloat) -> some View {
+        let points: [CGPoint] = samples.compactMap { sample in
+            guard let plotPoint = proxy.position(for: (x: sample.date, y: sample.steps)) else { return nil }
+            return CGPoint(x: plot.minX + plotPoint.x, y: plot.minY + plotPoint.y)
+        }
+        return Path { path in
+            guard let first = points.first else { return }
+            path.move(to: first)
+            var last = first
+            for point in points.dropFirst() {
+                path.addLine(to: CGPoint(x: point.x, y: last.y))
+                path.addLine(to: point)
+                last = point
+            }
+        }
+        .stroke(color, style: StrokeStyle(lineWidth: width, lineCap: .round, lineJoin: .round))
+    }
+
+    private func nowLine(proxy: ChartProxy, plot: CGRect, at date: Date) -> some View {
+        let x: CGFloat? = {
+            guard let plotPoint = proxy.position(for: (x: date, y: 0)) else { return nil }
+            return plot.minX + plotPoint.x
+        }()
+        return Path { path in
+            guard let x else { return }
+            path.move(to: CGPoint(x: x, y: plot.minY))
+            path.addLine(to: CGPoint(x: x, y: plot.maxY))
+        }
+        .stroke(Color.white.opacity(0.8), style: StrokeStyle(lineWidth: 1.25))
     }
 
     private var goalMarks: [Int] {
@@ -371,6 +442,15 @@ private struct FriendPlotLabel: View {
             .foregroundStyle(color)
             .lineLimit(1)
             .minimumScaleFactor(0.7)
+            .background {
+                if shadowed {
+                    Rectangle()
+                        .fill(Color.black.opacity(0.7))
+                        .padding(.horizontal, -4)
+                        .padding(.vertical, -2)
+                        .scaleEffect(x: 0.5, y: 0.25)
+                }
+            }
     }
 
     static func placement(name: String, fontSize: CGFloat, x: CGFloat, leading: CGFloat, trailing: CGFloat) -> (onRight: Bool, width: CGFloat) {
@@ -425,6 +505,193 @@ private enum AverageDay {
         (0...48).map { index in
             let date = start.addingTimeInterval(Double(index) * 30 * 60)
             return StepSample(id: index, date: date, steps: steps(at: date, start: start))
+        }
+    }
+}
+
+struct RefreshStepsIntent: AppIntent {
+    static var title: LocalizedStringResource = "Refresh Steps"
+    static var openAppWhenRun = false
+
+    func perform() async throws -> some IntentResult {
+        guard WidgetRefresh.claim() else { return .result() }
+        defer { WidgetRefresh.finish() }
+        await WidgetRefresh.pull()
+        WidgetCenter.shared.reloadAllTimelines()
+        return .result()
+    }
+}
+
+private enum WidgetRefresh {
+    private static let gap: TimeInterval = 2
+    private static let stampKey = "steps.widget.lastRefresh"
+    private static let lock = NSLock()
+    private static var inFlight = false
+
+    /// First tap runs. Further taps are ignored while a refresh is running and for two seconds after it starts.
+    static func claim() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !inFlight else { return false }
+        let defaults = UserDefaults(suiteName: WidgetSnapshot.suite)
+        let last = defaults?.object(forKey: stampKey) as? Date ?? .distantPast
+        guard Date().timeIntervalSince(last) >= gap else { return false }
+        inFlight = true
+        defaults?.set(Date(), forKey: stampKey)
+        return true
+    }
+
+    static func finish() {
+        lock.lock()
+        inFlight = false
+        UserDefaults(suiteName: WidgetSnapshot.suite)?.set(Date(), forKey: stampKey)
+        lock.unlock()
+    }
+
+    static func pull() async {
+        let start = Calendar.current.startOfDay(for: Date())
+        let now = Date()
+        async let stepsUpdate: Void = updateSteps(start: start, now: now)
+        async let friendsUpdate: Void = WidgetFriends.refresh(today: start)
+        await stepsUpdate
+        await friendsUpdate
+    }
+
+    private static func updateSteps(start: Date, now: Date) async {
+        let current = WidgetSnapshot.load(today: start)
+        let previous = current?.steps ?? current?.points.last?.steps ?? 0
+        if countsAllDevices() {
+            if let curve = await healthCurve(from: start, to: now),
+               curve.steps >= previous,
+               curve.steps > 0 || previous == 0 {
+                saveSteps(start: start, steps: curve.steps, points: curve.points)
+                return
+            }
+        }
+        let pedometer = await pedometerTotal(from: start, to: now)
+        let total: Int?
+        if let pedometer {
+            total = pedometer
+        } else {
+            total = await healthTotal(from: start, to: now)
+        }
+        guard let total, total >= previous else { return }
+        var points = current?.points ?? []
+        if points.isEmpty {
+            points = [StepSample(id: 0, date: start, steps: 0)]
+        }
+        if let last = points.last, now.timeIntervalSince(last.date) < 15 {
+            points[points.count - 1] = StepSample(id: last.id, date: now, steps: total)
+        } else {
+            points.append(StepSample(id: points.count, date: now, steps: total))
+        }
+        saveSteps(start: start, steps: total, points: points)
+    }
+
+    private static func saveSteps(start: Date, steps: Int, points: [StepSample]) {
+        let snapshot = WidgetSnapshot(
+            dayStart: start,
+            steps: steps,
+            offsets: points.map { $0.date.timeIntervalSince(start) },
+            stepsSeries: points.map(\.steps)
+        )
+        guard let defaults = UserDefaults(suiteName: WidgetSnapshot.suite),
+              let data = try? JSONEncoder().encode(snapshot) else { return }
+        defaults.set(data, forKey: WidgetSnapshot.key)
+        defaults.synchronize()
+        CurveCache.save(dayStart: start, steps: steps, points: points)
+    }
+
+    private static func countsAllDevices() -> Bool {
+        let defaults = UserDefaults(suiteName: WidgetSnapshot.suite)
+        guard defaults?.object(forKey: StepSourceKey) != nil else { return true }
+        return defaults?.bool(forKey: StepSourceKey) ?? true
+    }
+
+    private static let StepSourceKey = "steps.countAllDevices"
+
+    private static func healthCurve(from start: Date, to end: Date) async -> (steps: Int, points: [StepSample])? {
+        guard HKHealthStore.isHealthDataAvailable(),
+              let type = HKQuantityType.quantityType(forIdentifier: .stepCount) else { return nil }
+        let store = HKHealthStore()
+        let predicate = HKQuery.predicateForSamples(withStart: start, end: end, options: .strictStartDate)
+        let buckets: [(Date, Double)]? = await withCheckedContinuation { continuation in
+            let query = HKStatisticsCollectionQuery(
+                quantityType: type,
+                quantitySamplePredicate: predicate,
+                options: .cumulativeSum,
+                anchorDate: start,
+                intervalComponents: DateComponents(minute: 15)
+            )
+            query.initialResultsHandler = { _, collection, error in
+                _ = store
+                guard error == nil, let collection else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                var samples: [(Date, Double)] = []
+                collection.enumerateStatistics(from: start, to: end) { statistic, _ in
+                    let value = statistic.sumQuantity()?.doubleValue(for: .count()) ?? 0
+                    samples.append((statistic.startDate, value))
+                }
+                continuation.resume(returning: samples)
+            }
+            store.execute(query)
+        }
+        guard let buckets else { return nil }
+        var cumulative = 0.0
+        var points: [StepSample] = []
+        for (index, bucket) in buckets.enumerated() {
+            cumulative += bucket.1
+            points.append(StepSample(id: index, date: bucket.0, steps: Int(cumulative.rounded())))
+        }
+        let total = points.last?.steps ?? 0
+        if let last = points.last, end.timeIntervalSince(last.date) > 30 {
+            points.append(StepSample(id: points.count, date: end, steps: total))
+        }
+        if points.isEmpty {
+            points = [
+                StepSample(id: 0, date: start, steps: 0),
+                StepSample(id: 1, date: end, steps: total)
+            ]
+        }
+        return (total, points)
+    }
+
+    private static func pedometerTotal(from start: Date, to end: Date) async -> Int? {
+        guard CMPedometer.isStepCountingAvailable() else { return nil }
+        let pedometer = CMPedometer()
+        return await withCheckedContinuation { continuation in
+            pedometer.queryPedometerData(from: start, to: end) { data, error in
+                _ = pedometer
+                guard error == nil, let steps = data?.numberOfSteps.intValue else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                continuation.resume(returning: steps)
+            }
+        }
+    }
+
+    private static func healthTotal(from start: Date, to end: Date) async -> Int? {
+        guard HKHealthStore.isHealthDataAvailable(),
+              let type = HKQuantityType.quantityType(forIdentifier: .stepCount) else { return nil }
+        let store = HKHealthStore()
+        let predicate = HKQuery.predicateForSamples(withStart: start, end: end, options: .strictStartDate)
+        return await withCheckedContinuation { continuation in
+            let query = HKStatisticsQuery(
+                quantityType: type,
+                quantitySamplePredicate: predicate,
+                options: .cumulativeSum
+            ) { _, stats, error in
+                _ = store
+                guard error == nil, let quantity = stats?.sumQuantity() else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                continuation.resume(returning: Int(quantity.doubleValue(for: .count()).rounded()))
+            }
+            store.execute(query)
         }
     }
 }
@@ -555,11 +822,15 @@ private enum WidgetAverage {
 
 private enum WidgetFriends {
     private struct Stored: Codable {
+        var code: String?
         var name: String
         var colorIndex: Int
         var offsets: [TimeInterval]
         var steps: [Int]
     }
+
+    private static let key = "steps.widget.friends"
+    private static let containerID = "iCloud.com.bryandebourbon.steps"
 
     static func load(today: Date) -> [WidgetFriend] {
         guard let defaults = UserDefaults(suiteName: WidgetSnapshot.suite) else { return [] }
@@ -567,14 +838,112 @@ private enum WidgetFriends {
            defaults.bool(forKey: "steps.widget.showFriends") == false {
             return []
         }
-        guard let data = defaults.data(forKey: "steps.widget.friends"),
-              let stored = try? JSONDecoder().decode([Stored].self, from: data) else { return [] }
-        return stored.enumerated().map { offset, friend in
+        return read().enumerated().map { offset, friend in
             let points = zip(friend.offsets, friend.steps).enumerated().map { index, pair in
                 StepSample(id: index, date: today.addingTimeInterval(pair.0), steps: pair.1)
             }
             return WidgetFriend(id: offset, name: friend.name, colorIndex: offset, points: points)
         }
+    }
+
+    static func refresh(today: Date) async {
+        let current = read()
+        let codes = current.compactMap(\.code).filter { !$0.isEmpty }
+        guard !codes.isEmpty else { return }
+        let container = CKContainer(identifier: containerID)
+        let status = (try? await container.accountStatus()) ?? .couldNotDetermine
+        guard status == .available else { return }
+        let database = container.publicCloudDatabase
+        var next: [Stored] = []
+        next.reserveCapacity(current.count)
+        for friend in current {
+            guard let code = friend.code, !code.isEmpty else {
+                next.append(friend)
+                continue
+            }
+            guard let record = try? await database.record(for: CKRecord.ID(recordName: code)),
+                  let encoded = record["samples"] as? String,
+                  let day = record["day"] as? String else {
+                next.append(friend)
+                continue
+            }
+            let zone = (record["zone"] as? String).flatMap(TimeZone.init(identifier:))
+            let samples = decode(encoded, friendDay: day, zone: zone, viewerStart: today)
+            let incoming = samples.last?.steps ?? 0
+            let held = friend.steps.last ?? 0
+            guard !samples.isEmpty, incoming >= held else {
+                next.append(friend)
+                continue
+            }
+            let name = (record["name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? friend.name
+            next.append(Stored(
+                code: code,
+                name: name,
+                colorIndex: friend.colorIndex,
+                offsets: samples.map { $0.date.timeIntervalSince(today) },
+                steps: samples.map(\.steps)
+            ))
+        }
+        guard next.map(\.steps) != current.map(\.steps) || next.map(\.name) != current.map(\.name) else { return }
+        guard let defaults = UserDefaults(suiteName: WidgetSnapshot.suite),
+              let data = try? JSONEncoder().encode(next) else { return }
+        defaults.set(data, forKey: key)
+        defaults.synchronize()
+    }
+
+    private static func read() -> [Stored] {
+        guard let data = UserDefaults(suiteName: WidgetSnapshot.suite)?.data(forKey: key),
+              let stored = try? JSONDecoder().decode([Stored].self, from: data) else { return [] }
+        return stored
+    }
+
+    private static func decode(
+        _ encoded: String,
+        friendDay: String,
+        zone: TimeZone?,
+        viewerStart: Date
+    ) -> [(date: Date, steps: Int)] {
+        let friendZone = zone ?? TimeZone.current
+        guard let origin = startOfDay(friendDay, zone: friendZone) else { return [] }
+        let viewerEnd = viewerStart.addingTimeInterval(24 * 60 * 60)
+        let friendEnd = origin.addingTimeInterval(24 * 60 * 60)
+        guard origin < viewerEnd, friendEnd > viewerStart else { return [] }
+
+        var points: [(date: Date, steps: Int)] = [(origin, 0)]
+        for part in encoded.split(separator: ",") {
+            let bits = part.split(separator: ":")
+            guard bits.count == 2, let minute = Int(bits[0]), let steps = Int(bits[1]) else { continue }
+            points.append((origin.addingTimeInterval(TimeInterval(minute * 60)), steps))
+        }
+        points.sort { $0.date < $1.date }
+
+        let now = min(Date(), viewerEnd.addingTimeInterval(-1))
+        var carry = 0
+        var visible: [(date: Date, steps: Int)] = []
+        for point in points {
+            if point.date < viewerStart {
+                carry = point.steps
+                continue
+            }
+            if point.date > now { break }
+            if visible.isEmpty {
+                visible.append((viewerStart, carry))
+            }
+            visible.append(point)
+        }
+        if visible.isEmpty, carry > 0, now >= viewerStart {
+            visible = [(viewerStart, carry), (now, carry)]
+        }
+        return visible
+    }
+
+    private static func startOfDay(_ key: String, zone: TimeZone) -> Date? {
+        let formatter = DateFormatter()
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = zone
+        formatter.dateFormat = "yyyy-MM-dd"
+        return formatter.date(from: key)
     }
 }
 

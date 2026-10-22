@@ -4,17 +4,107 @@ import UIKit
 struct TodayScreen: View {
     @Environment(WalkStore.self) private var store
     @Environment(FriendStore.self) private var friends
+    @Environment(AccountStore.self) private var account
     @Environment(\.scenePhase) private var scenePhase
     @State private var showFriends = false
-    @State private var showGoal = false
+    @State private var searchX: CGFloat = 0
+    @State private var searchOpen = false
+    @State private var searchProfile = false
+    @State private var pageWidth: CGFloat = 393
     @State private var goal = StepGoal.load()
+    @State private var week: [DaySteps] = []
     @State private var showTenKConfetti = false
     @State private var showCongratulations = false
     @State private var confettiID = 0
     @State private var tenKOrigin: CGPoint?
     @State private var congratsTask: Task<Void, Never>?
+    @State private var profileSync: Task<Void, Never>?
+    @State private var chartSync: Task<Void, Never>?
+    @State private var lastStatSync = Date.distantPast
+    @State private var selectedDate = Calendar.current.startOfDay(for: Date())
+    @State private var pastDay: WalkDay?
+    @State private var pastFriends: [FriendCurve] = []
+    @State private var pastScrub: Date?
+    @State private var friendWeeks: [FriendChartWeek] = []
+
 
     var body: some View {
+        GeometryReader { geo in
+            HStack(spacing: 0) {
+                home
+                    .frame(width: geo.size.width, height: geo.size.height)
+                PeopleSearchSheet(isActive: searchOpen, onClose: closeSearch, profileOpen: $searchProfile)
+                    .frame(width: geo.size.width, height: geo.size.height)
+            }
+            .offset(x: searchX)
+            .frame(width: geo.size.width, height: geo.size.height, alignment: .leading)
+            .background(Color.black.ignoresSafeArea())
+            .onAppear { pageWidth = geo.size.width }
+            .onChange(of: geo.size.width) { _, width in
+                pageWidth = width
+                if searchOpen { searchX = -width }
+            }
+        }
+        .clipped()
+        .background {
+            SearchPager(
+                enabled: !showFriends && !searchProfile,
+                searchOpen: searchOpen,
+                onHold: {
+                    withAnimation(.spring(response: 0.35, dampingFraction: 0.9)) {
+                        searchX = searchOpen ? -pageWidth : 0
+                    }
+                },
+                onMove: { translation in
+                    let x: CGFloat
+                    if searchOpen {
+                        x = -pageWidth + max(0, translation)
+                    } else if translation < 0 {
+                        x = translation
+                    } else {
+                        x = 0
+                    }
+                    if x > 0 {
+                        searchX = x * 0.2
+                    } else if x < -pageWidth {
+                        searchX = -pageWidth + (x + pageWidth) * 0.2
+                    } else {
+                        searchX = x
+                    }
+                },
+                onEnd: { translation, velocity in
+                    if !searchOpen, translation >= 0 {
+                        withAnimation(.spring(response: 0.42, dampingFraction: 0.88)) {
+                            searchX = 0
+                        }
+                        return
+                    }
+                    let projected = searchX + velocity * 0.16
+                    let open = projected < -pageWidth * 0.32
+                    withAnimation(.spring(response: 0.42, dampingFraction: 0.88)) {
+                        searchOpen = open
+                        searchX = open ? -pageWidth : 0
+                    }
+                }
+            )
+        }
+    }
+
+    private func openSearch() {
+        withAnimation(.spring(response: 0.42, dampingFraction: 0.88)) {
+            searchOpen = true
+            searchX = -pageWidth
+        }
+    }
+
+    private func closeSearch() {
+        withAnimation(.spring(response: 0.42, dampingFraction: 0.88)) {
+            searchOpen = false
+            searchX = 0
+        }
+    }
+
+    private var home: some View {
         ZStack {
             Color.black
                 .ignoresSafeArea()
@@ -51,17 +141,50 @@ struct TodayScreen: View {
             celebrateTenKIfNeeded()
         }
         .task {
+            let revoked = await account.restore()
             await friends.ensureIdentity()
+            if revoked {
+                await friends.unpublishAccount()
+            } else if account.isSignedIn, account.photo == nil {
+                await friends.loadMemberPhoto(recordName: "account-\(friends.code)")
+                if let image = friends.memberPhotos["account-\(friends.code)"] {
+                    account.adoptCloudPhoto(image)
+                }
+            }
             await friends.fetchThenUpdateWidget()
             friends.start(day: store.day)
             celebrateTenKIfNeeded()
             await store.load()
             celebrateTenKIfNeeded()
             if let day = store.day { friends.note(day) }
+            if account.isSignedIn {
+                await syncOfficialProfile(includePhoto: true, force: true)
+            }
+            if !store.usingSample {
+                await DayCharts.publishRecent(code: friends.code, countAll: StepSource.countsAll())
+                await reloadFriendCharts()
+            }
+        }
+        .onChange(of: friends.friends) { _, _ in
+            Task { await reloadFriendCharts() }
+        }
+        .onChange(of: account.profileToken) { _, _ in
+            guard account.isSignedIn else { return }
+            Task { await syncOfficialProfile(includePhoto: true, force: true) }
+        }
+        .onChange(of: account.name) { _, name in
+            guard account.isSignedIn, !account.signingOut else { return }
+            let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            if friends.displayName != trimmed {
+                friends.displayName = trimmed
+            }
+            scheduleProfileSync()
         }
         .onChange(of: store.day?.stats.steps) { _, _ in
             celebrateTenKIfNeeded()
             if let day = store.day { friends.note(day) }
+            scheduleProfileSync()
+            scheduleChartSync()
         }
         .onChange(of: store.usingSample) { _, _ in
             celebrateTenKIfNeeded()
@@ -120,188 +243,655 @@ struct TodayScreen: View {
         }
     }
 
+    private var viewingToday: Bool {
+        Calendar.current.isDateInToday(selectedDate)
+    }
+
+    private var shownSteps: Int {
+        if viewingToday {
+            if store.isScrubbing, let steps = store.displayPoint?.cumulativeSteps {
+                return steps
+            }
+            return store.day?.stats.steps ?? 0
+        }
+        if let pastScrub, let pastDay, let point = pastDay.point(nearestTo: pastScrub) {
+            return point.cumulativeSteps
+        }
+        return pastDay?.stats.steps ?? 0
+    }
+
     private func readyContent(_ day: WalkDay) -> some View {
-        VStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: 6) {
+        GeometryReader { geo in
+            let sixth = geo.size.height / 6
+            VStack(spacing: 0) {
                 header(for: day)
+                    .padding(.top, 4)
+                    .padding(.bottom, 6)
                 if store.usingSample {
                     Button("Use live steps", action: store.useLiveWalk)
                         .buttonStyle(.bordered)
                         .tint(.white)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 20)
+                        .padding(.bottom, 4)
+                }
+                ProgressChartView(
+                    day: chartDay(today: day),
+                    scrubDate: viewingToday ? store.scrubDate : pastScrub,
+                    celebrating: showTenKConfetti && viewingToday,
+                    showCongratulations: showCongratulations && viewingToday,
+                    burstID: confettiID,
+                    friends: chartFriends,
+                    goal: goal,
+                    userName: friends.displayName,
+                    onBegin: beginScrub(at:),
+                    onChange: updateScrub(at:),
+                    onEnd: endScrub
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                weekBars(chartHeight: max(56, sixth - 36))
+                    .frame(height: sixth)
+                    .padding(.horizontal, 8)
+            }
+            .frame(width: geo.size.width, height: geo.size.height, alignment: .top)
+        }
+        .sheet(isPresented: $showFriends) {
+            FriendsSheet()
+        }
+        .onChange(of: showFriends) { _, show in
+            guard show else {
+                goal = StepGoal.load()
+                return
+            }
+            if let day = store.day { friends.publishNow(day) }
+            Task {
+                await friends.ensureIdentity()
+                await syncOfficialProfile(includePhoto: false, force: true)
+            }
+        }
+        .task(id: store.usingSample) {
+            await reloadWeek()
+        }
+        .onChange(of: store.day?.stats.steps) { _, steps in
+            guard let steps else { return }
+            let today = Calendar.current.startOfDay(for: Date())
+            if let index = week.firstIndex(where: { Calendar.current.isDate($0.date, inSameDayAs: today) }) {
+                week[index].steps = steps
+            }
+        }
+    }
+
+    private var chartFriends: [FriendCurve] {
+        if store.usingSample { return [] }
+        if viewingToday { return coloredLikeTheList(friends.friends) }
+        return pastFriends
+    }
+
+    /// The day chart paints each friend by their place in this list, not the stored slot.
+    private func coloredLikeTheList(_ curves: [FriendCurve]) -> [FriendCurve] {
+        friends.friends.enumerated().compactMap { index, friend in
+            guard let curve = curves.first(where: { $0.id == friend.id }) else { return nil }
+            return FriendCurve(id: curve.id, name: curve.name, colorIndex: index, samples: curve.samples)
+        }
+    }
+
+    private func chartDay(today: WalkDay) -> WalkDay {
+        if viewingToday { return today }
+        return pastDay ?? DayCharts.emptyDay(on: selectedDate, average: store.averageCurve(on: selectedDate))
+    }
+
+    private func beginScrub(at date: Date) {
+        if viewingToday {
+            store.beginScrub(at: date)
+        } else {
+            pastScrub = date
+        }
+    }
+
+    private func updateScrub(at date: Date) {
+        if viewingToday {
+            store.updateScrub(at: date)
+        } else {
+            pastScrub = date
+        }
+    }
+
+    private func endScrub() {
+        if viewingToday {
+            store.endScrub()
+        } else {
+            pastScrub = nil
+        }
+    }
+
+    private func selectDay(_ date: Date) {
+        let day = Calendar.current.startOfDay(for: date)
+        selectedDate = day
+        pastScrub = nil
+        store.endScrub()
+        guard !Calendar.current.isDateInToday(day) else {
+            pastDay = nil
+            pastFriends = []
+            return
+        }
+        let steps = week.first { Calendar.current.isDate($0.date, inSameDayAs: day) }?.steps
+        let average = store.averageCurve(on: day)
+            pastFriends = coloredLikeTheList(storedFriends(on: day))
+            if store.usingSample {
+            pastDay = DayCharts.sampleDay(on: day, steps: steps ?? 0, average: average)
+            return
+        }
+        pastDay = DayCharts.emptyDay(on: day, average: average)
+        Task {
+            let loaded = await DayCharts.ownDay(on: day, steps: steps, average: average, countAll: StepSource.countsAll())
+            guard Calendar.current.isDate(selectedDate, inSameDayAs: day) else { return }
+            pastDay = loaded
+            pastFriends = coloredLikeTheList(storedFriends(on: day))
+        }
+    }
+
+    private func storedFriends(on date: Date) -> [FriendCurve] {
+        let key = dayKey(date)
+        return friendWeeks.compactMap { week in
+            guard let samples = week.curves[key], samples.contains(where: { $0.steps > 0 }) else { return nil }
+            return FriendCurve(id: week.id, name: week.name, colorIndex: week.colorIndex, samples: samples)
+        }
+    }
+
+    private var friendWeekMarks: [FriendWeekMark] {
+        let today = Calendar.current.startOfDay(for: Date())
+        return friends.friends.enumerated().compactMap { index, friend in
+            var days = friendWeeks.first { $0.id == friend.id }?.totals ?? []
+            if friend.steps > 0 {
+                if let slot = days.firstIndex(where: { Calendar.current.isDate($0.date, inSameDayAs: today) }) {
+                    days[slot].steps = max(days[slot].steps, friend.steps)
+                } else {
+                    days.append(DaySteps(date: today, steps: friend.steps))
                 }
             }
-            .padding(.horizontal, 20)
-            .padding(.top, 8)
-            .padding(.bottom, 4)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            days.sort { $0.date < $1.date }
+            guard !days.isEmpty else { return nil }
+            return FriendWeekMark(id: friend.id, name: friend.name, colorIndex: index, days: days)
+        }
+    }
 
-            ProgressChartView(
-                day: day,
-                scrubDate: store.scrubDate,
-                celebrating: showTenKConfetti,
-                showCongratulations: showCongratulations,
-                burstID: confettiID,
-                friends: store.usingSample ? [] : friends.friends,
-                goal: goal,
-                userName: friends.displayName,
-                onBegin: store.beginScrub(at:),
-                onChange: store.updateScrub(at:),
-                onEnd: store.endScrub
-            )
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .sheet(isPresented: $showFriends) {
-                FriendsSheet()
-            }
-            .onChange(of: showFriends) { _, show in
-                guard show else { return }
-                if let day = store.day { friends.publishNow(day) }
-                Task { await friends.ensureIdentity() }
-            }
-            .sheet(isPresented: $showGoal) {
-                GoalSheet(goal: goal) { value in
-                    goal = StepGoal.save(value)
-                }
-            }
+    private func dayKey(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = .current
+        formatter.dateFormat = "yyyy-MM-dd"
+        return formatter.string(from: date)
+    }
 
-            HeroStatsView(
-                steps: store.isScrubbing
-                    ? (store.displayPoint?.cumulativeSteps ?? day.stats.steps)
-                    : day.stats.steps
-            )
-            .padding(.horizontal, 20)
-            .padding(.bottom, 12)
+    private func reloadFriendCharts() async {
+        guard !store.usingSample else {
+            friendWeeks = []
+            return
+        }
+        friendWeeks = await DayCharts.loadWeek(friends.friends)
+        guard !viewingToday else { return }
+        pastFriends = coloredLikeTheList(storedFriends(on: selectedDate))
+    }
+
+    private func scheduleChartSync() {
+        guard !store.usingSample else { return }
+        chartSync?.cancel()
+        chartSync = Task {
+            try? await Task.sleep(nanoseconds: 45_000_000_000)
+            guard !Task.isCancelled else { return }
+            await DayCharts.publishRecent(code: friends.code, countAll: StepSource.countsAll())
+            await reloadFriendCharts()
+        }
+    }
+
+    private func weekBars(chartHeight: CGFloat) -> some View {
+        WeekBarChart(
+            days: week.isEmpty ? WeekSteps.placeholder() : week,
+            goal: goal,
+            chartHeight: chartHeight,
+            selected: selectedDate,
+            friends: friendWeekMarks,
+            onSelect: selectDay
+        )
+        .padding(.horizontal, 16)
+    }
+
+    private func reloadWeek() async {
+        if store.usingSample {
+            week = WeekSteps.sample(todaySteps: store.day?.stats.steps ?? 8_000)
+        } else {
+            week = await WeekSteps.fetch(countAll: StepSource.countsAll(), todaySteps: store.day?.stats.steps)
         }
     }
 
     private func header(for day: WalkDay) -> some View {
-        HStack(alignment: .top, spacing: 12) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(Formatters.dayHeader.string(from: day.date).uppercased())
-                    .font(.system(size: 13, weight: .semibold))
-                    .tracking(1.0)
-                    .foregroundStyle(Color.white.opacity(0.55))
-                Text(day.source == .sample ? "Sample day · hold the chart to scrub" : "Hold the chart to scrub")
+        ZStack {
+            if day.source == .sample {
+                Text("Sample day")
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(Color.white.opacity(0.4))
             }
-            Spacer(minLength: 0)
-            HStack(spacing: 2) {
-                Button {
-                    showGoal = true
-                } label: {
-                    Image(systemName: "target")
-                        .font(.system(size: 18, weight: .semibold))
-                        .frame(width: 36, height: 36)
-                }
-                .buttonStyle(.plain)
-                .foregroundStyle(.white)
-                .accessibilityLabel("Step goal")
-                Button {
-                    showFriends = true
-                    if let day = store.day { friends.publishNow(day) }
-                } label: {
-                    Image(systemName: "person.2")
-                        .font(.system(size: 18, weight: .semibold))
-                        .frame(width: 36, height: 36)
-                }
-                .buttonStyle(.plain)
-                .foregroundStyle(.white)
-                .accessibilityLabel("Friends")
-            }
-        }
-    }
-}
-
-private struct GoalSheet: View {
-    @Environment(\.dismiss) private var dismiss
-    @State private var text: String
-    var onSave: (Int) -> Void
-
-    init(goal: Int, onSave: @escaping (Int) -> Void) {
-        _text = State(initialValue: String(goal))
-        self.onSave = onSave
-    }
-
-    var body: some View {
-        NavigationStack {
-            VStack(spacing: 18) {
-                GoalField(text: $text)
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 56)
-                Text("steps a day")
-                    .font(.system(size: 15, weight: .medium))
-                    .foregroundStyle(Color.white.opacity(0.55))
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(Color.black)
-            .navigationTitle("Goal")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }
-                        .tint(.white)
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") {
-                        if let value = Int(text), value > 0 {
-                            onSave(value)
-                        }
-                        dismiss()
+            HStack(alignment: .top, spacing: 8) {
+                    stepCount
+                    Spacer(minLength: 8)
+                    Button {
+                        showFriends = true
+                        if let day = store.day { friends.publishNow(day) }
+                    } label: {
+                        accountButton
                     }
-                    .tint(.white)
-                }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.white)
+                    .accessibilityLabel("Account")
+                    Button {
+                        openSearch()
+                    } label: {
+                        Image(systemName: "magnifyingglass")
+                            .font(.system(size: 18, weight: .semibold))
+                            .frame(width: 36, height: 36)
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.white)
+                    .zIndex(1)
+                    .accessibilityLabel("Search")
             }
         }
-        .preferredColorScheme(.dark)
-        .presentationDetents([.medium])
+        .padding(.horizontal, 20)
+    }
+
+    private var stepCount: some View {
+        StepCountLabel(text: Formatters.steps(shownSteps))
+            .layoutPriority(1)
+    }
+
+    @ViewBuilder
+    private var accountButton: some View {
+        if account.isSignedIn {
+            FaceAvatar(
+                image: account.photo,
+                name: account.name.isEmpty ? friends.displayName : account.name,
+                size: 32
+            )
+            .frame(width: 32, height: 32)
+        } else {
+            Image(systemName: "person.2")
+                .font(.system(size: 18, weight: .semibold))
+                .frame(width: 32, height: 32)
+        }
+    }
+
+    private func scheduleProfileSync() {
+        guard account.isSignedIn else { return }
+        profileSync?.cancel()
+        profileSync = Task {
+            try? await Task.sleep(nanoseconds: 800_000_000)
+            guard !Task.isCancelled else { return }
+            await syncOfficialProfile(includePhoto: false, force: false)
+        }
+    }
+
+    private func syncOfficialProfile(includePhoto: Bool, force: Bool) async {
+        guard account.isSignedIn, let userID = account.userID else { return }
+        if !force, Date().timeIntervalSince(lastStatSync) < 45 { return }
+        let generation = account.generation
+        let days: [DaySteps]
+        if store.usingSample {
+            days = []
+        } else {
+            days = await WeekSteps.fetch(countAll: StepSource.countsAll(), todaySteps: store.day?.stats.steps)
+        }
+        guard account.generation == generation, account.isSignedIn else { return }
+        await friends.publishAccount(
+            name: account.name,
+            email: account.email,
+            userID: userID,
+            goal: goal,
+            days: days,
+            photoData: includePhoto ? account.photoData : nil
+        )
+        lastStatSync = Date()
     }
 }
 
-private struct GoalField: UIViewRepresentable {
-    @Binding var text: String
+/// The number is a 90pt thin face. “steps” is that face in bold, scaled down,
+/// and the view’s top edge is the top of the digits.
+private struct StepCountLabel: UIViewRepresentable {
+    var text: String
 
-    func makeCoordinator() -> Coordinator {
-        Coordinator(text: $text)
+    func makeUIView(context: Context) -> StepCountCanvas {
+        let view = StepCountCanvas()
+        view.backgroundColor = .clear
+        view.isOpaque = false
+        view.isUserInteractionEnabled = false
+        view.contentMode = .redraw
+        view.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        view.setContentHuggingPriority(.required, for: .horizontal)
+        view.setContentHuggingPriority(.required, for: .vertical)
+        return view
     }
 
-    func makeUIView(context: Context) -> UITextField {
-        let field = UITextField()
-        field.keyboardType = .numberPad
-        field.textAlignment = .center
-        field.font = .systemFont(ofSize: 48, weight: .thin)
-        field.textColor = .white
-        field.tintColor = .white
-        field.delegate = context.coordinator
-        field.text = text
-        field.addTarget(context.coordinator, action: #selector(Coordinator.changed(_:)), for: .editingChanged)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-            field.becomeFirstResponder()
-            DispatchQueue.main.async {
-                field.selectAll(nil)
+    func updateUIView(_ view: StepCountCanvas, context: Context) {
+        guard view.steps != text else { return }
+        view.steps = text
+        view.invalidateIntrinsicContentSize()
+        view.setNeedsDisplay()
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: StepCountCanvas, context: Context) -> CGSize? {
+        let natural = uiView.naturalSize
+        guard natural.width > 0, natural.height > 0 else { return .zero }
+        let offered = proposal.width ?? natural.width
+        let width = min(max(offered, 1), natural.width)
+        let scale = width / natural.width
+        return CGSize(width: width, height: natural.height * scale)
+    }
+}
+
+private final class StepCountCanvas: UIView {
+    var steps = "" {
+        didSet { invalidateIntrinsicContentSize() }
+    }
+
+    private let faceSize: CGFloat = 90
+    private let wordScale: CGFloat = 15 / 90
+    private let gap: CGFloat = 6
+
+    override var intrinsicContentSize: CGSize { naturalSize }
+
+    var naturalSize: CGSize {
+        let font = face
+        let width = textWidth(steps, font: font) + gap + textWidth("steps", font: wordFace) * wordScale
+        let height = font.capHeight + abs(font.descender)
+        return CGSize(width: ceil(width), height: ceil(height))
+    }
+
+    override func draw(_ rect: CGRect) {
+        guard let ctx = UIGraphicsGetCurrentContext() else { return }
+        let natural = naturalSize
+        guard natural.width > 0, natural.height > 0 else { return }
+        let font = face
+        let descent = abs(font.descender)
+        let numberWidth = textWidth(steps, font: font)
+        let fit = rect.width / natural.width
+
+        ctx.saveGState()
+        ctx.scaleBy(x: fit, y: fit)
+        ctx.translateBy(x: 0, y: natural.height)
+        ctx.scaleBy(x: 1, y: -1)
+        ctx.textMatrix = .identity
+
+        let digits = NSAttributedString(string: steps, attributes: [
+            .font: font,
+            .foregroundColor: UIColor.white
+        ])
+        let word = NSAttributedString(string: "steps", attributes: [
+            .font: wordFace,
+            .foregroundColor: UIColor.white.withAlphaComponent(0.5)
+        ])
+        ctx.textPosition = CGPoint(x: 0, y: descent)
+        CTLineDraw(CTLineCreateWithAttributedString(digits), ctx)
+
+        ctx.translateBy(x: numberWidth + gap, y: descent)
+        ctx.scaleBy(x: wordScale, y: wordScale)
+        ctx.textPosition = .zero
+        CTLineDraw(CTLineCreateWithAttributedString(word), ctx)
+        ctx.restoreGState()
+    }
+
+    private var face: UIFont { rounded(weight: .thin) }
+    private var wordFace: UIFont { rounded(weight: .bold) }
+
+    private func rounded(weight: UIFont.Weight) -> UIFont {
+        let base = UIFont.systemFont(ofSize: faceSize, weight: weight)
+        return UIFont(descriptor: base.fontDescriptor.withDesign(.rounded) ?? base.fontDescriptor, size: faceSize)
+    }
+
+    private func textWidth(_ string: String, font: UIFont) -> CGFloat {
+        let line = CTLineCreateWithAttributedString(NSAttributedString(string: string, attributes: [.font: font]))
+        return CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
+    }
+}
+
+private struct HeaderHeightKey: PreferenceKey {
+    static var defaultValue: CGFloat = 72
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = nextValue()
+    }
+}
+
+private struct SearchPager: UIViewRepresentable {
+    var enabled: Bool
+    var searchOpen: Bool
+    var onHold: () -> Void
+    var onMove: (CGFloat) -> Void
+    var onEnd: (CGFloat, CGFloat) -> Void
+
+    func makeUIView(context: Context) -> SearchPagerView {
+        let view = SearchPagerView()
+        view.onHold = onHold
+        view.onMove = onMove
+        view.onEnd = onEnd
+        view.isEnabled = enabled
+        view.searchOpen = searchOpen
+        return view
+    }
+
+    func updateUIView(_ view: SearchPagerView, context: Context) {
+        view.onHold = onHold
+        view.onMove = onMove
+        view.onEnd = onEnd
+        view.isEnabled = enabled
+        view.searchOpen = searchOpen
+    }
+
+    static func dismantleUIView(_ view: SearchPagerView, coordinator: ()) {
+        view.removePan()
+    }
+}
+
+private final class SearchPagerView: UIView, UIGestureRecognizerDelegate {
+    var onHold: (() -> Void)?
+    var onMove: ((CGFloat) -> Void)?
+    var onEnd: ((CGFloat, CGFloat) -> Void)?
+    var isEnabled = true
+    var searchOpen = false
+    private var pan: UIPanGestureRecognizer?
+    private var holdObserver: NSObjectProtocol?
+
+    deinit {
+        if let holdObserver {
+            NotificationCenter.default.removeObserver(holdObserver)
+        }
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        guard let window else {
+            removePan()
+            return
+        }
+        if pan == nil {
+            let pan = UIPanGestureRecognizer(target: self, action: #selector(panned(_:)))
+            pan.cancelsTouchesInView = false
+            pan.delegate = self
+            self.pan = pan
+            window.addGestureRecognizer(pan)
+        }
+        if holdObserver == nil {
+            holdObserver = NotificationCenter.default.addObserver(
+                forName: ChartHold.changed,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                self?.stopForHold()
             }
         }
-        return field
     }
 
-    func updateUIView(_ field: UITextField, context: Context) {
-        if field.text != text {
-            field.text = text
+    private func stopForHold() {
+        guard ChartHold.active else { return }
+        if let pan, pan.state == .began || pan.state == .changed || pan.state == .possible {
+            pan.isEnabled = false
+            pan.isEnabled = true
+        }
+        onHold?()
+    }
+
+    func removePan() {
+        pan?.view?.removeGestureRecognizer(pan!)
+        pan = nil
+    }
+
+    override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        guard isEnabled, !ChartHold.active, let pan = gestureRecognizer as? UIPanGestureRecognizer else { return false }
+        let velocity = pan.velocity(in: window)
+        guard abs(velocity.x) > abs(velocity.y) else { return false }
+        return searchOpen ? velocity.x > 0 : velocity.x < 0
+    }
+
+    func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer,
+        shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+    ) -> Bool {
+        true
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        guard isEnabled, !ChartHold.active else { return false }
+        if touch.location(in: window).y < 8 { return false }
+        var view = touch.view
+        while let current = view {
+            if current is UITextField || current is UIControl { return false }
+            view = current.superview
+        }
+        return true
+    }
+
+    @objc private func panned(_ pan: UIPanGestureRecognizer) {
+        if ChartHold.active { return }
+        let translation = pan.translation(in: window).x
+        switch pan.state {
+        case .changed:
+            onMove?(translation)
+        case .ended:
+            onEnd?(translation, pan.velocity(in: window).x)
+        case .cancelled, .failed:
+            onHold?()
+        default:
+            break
+        }
+    }
+}
+
+private struct PullCatcher: UIViewRepresentable {
+    var pull: CGFloat
+    var enabled: Bool
+    var onChange: (CGFloat) -> Void
+    var onEnd: (CGFloat, CGFloat) -> Void
+
+    func makeUIView(context: Context) -> PullCatcherView {
+        let view = PullCatcherView()
+        view.onChange = onChange
+        view.onEnd = onEnd
+        view.currentPull = pull
+        view.isEnabled = enabled
+        return view
+    }
+
+    func updateUIView(_ view: PullCatcherView, context: Context) {
+        view.onChange = onChange
+        view.onEnd = onEnd
+        view.currentPull = pull
+        view.isEnabled = enabled
+    }
+
+    static func dismantleUIView(_ view: PullCatcherView, coordinator: ()) {
+        view.removePan()
+    }
+}
+
+private final class PullCatcherView: UIView, UIGestureRecognizerDelegate {
+    var onChange: ((CGFloat) -> Void)?
+    var onEnd: ((CGFloat, CGFloat) -> Void)?
+    var currentPull: CGFloat = 0
+    var isEnabled = true
+    private var pan: UIPanGestureRecognizer?
+    private var originPull: CGFloat = 0
+    private var decided = false
+    private var vertical = false
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        guard let window else {
+            removePan()
+            return
+        }
+        if pan == nil {
+            let pan = UIPanGestureRecognizer(target: self, action: #selector(panned(_:)))
+            pan.cancelsTouchesInView = false
+            pan.delegate = self
+            self.pan = pan
+            window.addGestureRecognizer(pan)
         }
     }
 
-    final class Coordinator: NSObject, UITextFieldDelegate {
-        var text: Binding<String>
+    func removePan() {
+        pan?.view?.removeGestureRecognizer(pan!)
+        pan = nil
+    }
 
-        init(text: Binding<String>) {
-            self.text = text
+    override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        guard isEnabled, let pan = gestureRecognizer as? UIPanGestureRecognizer else { return false }
+        let velocity = pan.velocity(in: window)
+        if abs(velocity.x) > abs(velocity.y) { return false }
+        if velocity.y < 0, currentPull <= 1 { return false }
+        return true
+    }
+
+    func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer,
+        shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+    ) -> Bool {
+        true
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        guard isEnabled else { return false }
+        let top = touch.location(in: window).y
+        if top < 8 { return false }
+        var view = touch.view
+        while let current = view {
+            if current is UITextField || current is UIControl { return false }
+            view = current.superview
         }
+        return true
+    }
 
-        @objc func changed(_ field: UITextField) {
-            let digits = String((field.text ?? "").filter(\.isNumber).prefix(6))
-            if field.text != digits {
-                field.text = digits
+    @objc private func panned(_ pan: UIPanGestureRecognizer) {
+        let translation = pan.translation(in: window)
+        switch pan.state {
+        case .began:
+            originPull = currentPull
+            decided = false
+            vertical = false
+        case .changed:
+            if !decided {
+                if abs(translation.x) < 8, abs(translation.y) < 8 { return }
+                decided = true
+                vertical = abs(translation.y) > abs(translation.x)
+                originPull = currentPull
             }
-            text.wrappedValue = digits
+            guard vertical else { return }
+            onChange?(originPull + translation.y)
+        case .ended, .cancelled, .failed:
+            if vertical {
+                onEnd?(originPull + translation.y, pan.velocity(in: window).y)
+            }
+            decided = false
+            vertical = false
+        default:
+            break
         }
     }
 }
@@ -312,12 +902,14 @@ private struct GoalField: UIViewRepresentable {
     return TodayScreen()
         .environment(store)
         .environment(FriendStore())
+        .environment(AccountStore())
 }
 
 #Preview("Loading") {
     TodayScreen()
         .environment(WalkStore())
         .environment(FriendStore())
+        .environment(AccountStore())
 }
 
 #Preview("Empty") {
@@ -326,6 +918,7 @@ private struct GoalField: UIViewRepresentable {
     return TodayScreen()
         .environment(store)
         .environment(FriendStore())
+        .environment(AccountStore())
 }
 
 #Preview("Error") {
@@ -334,4 +927,5 @@ private struct GoalField: UIViewRepresentable {
     return TodayScreen()
         .environment(store)
         .environment(FriendStore())
+        .environment(AccountStore())
 }

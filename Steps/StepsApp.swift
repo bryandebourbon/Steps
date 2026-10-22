@@ -6,12 +6,14 @@ struct StepsApp: App {
     @UIApplicationDelegateAdaptor(StepsAppDelegate.self) private var delegate
     @State private var store = WalkStore()
     @State private var friends = FriendStore.shared
+    @State private var account = AccountStore()
 
     var body: some Scene {
         WindowGroup {
             TodayScreen()
                 .environment(store)
                 .environment(friends)
+                .environment(account)
                 .preferredColorScheme(.dark)
         }
     }

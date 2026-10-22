@@ -48,29 +48,12 @@ struct ProgressChartView: View {
             }
             .foregroundStyle(comparison.isBehind ? Palette.behind : Palette.ahead)
 
-            if !friends.isEmpty {
-                HStack(spacing: 12) {
-                    ForEach(Array(friends.enumerated()), id: \.element.id) { index, friend in
-                        HStack(spacing: 5) {
-                            Circle()
-                                .fill(Palette.friendColor(index))
-                                .frame(width: 7, height: 7)
-                            Text("\(friend.name) \(friend.steps.formatted())")
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(Palette.friendColor(index))
-                                .lineLimit(1)
-                        }
-                    }
-                }
-            }
-
             chart
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .accessibilityLabel("Steps over time compared with your average day")
 
         }
         .padding(.horizontal, 16)
-        .padding(.top, 8)
         .coordinateSpace(name: "progressChart")
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(Color.black)
@@ -93,14 +76,14 @@ struct ProgressChartView: View {
 
     private var chart: some View {
         Chart {
-            ForEach(Array(friends.enumerated()), id: \.element.id) { index, friend in
+            ForEach(friends) { friend in
                 ForEach(friend.samples) { sample in
                     LineMark(
                         x: .value("Time", sample.date),
                         y: .value("Steps", sample.steps),
-                        series: .value("Series", "Friend-\(index)")
+                        series: .value("Series", "Friend-\(friend.colorIndex)")
                     )
-                    .foregroundStyle(by: .value("Series", "Friend-\(index)"))
+                    .foregroundStyle(by: .value("Series", "Friend-\(friend.colorIndex)"))
                     .interpolationMethod(.stepEnd)
                     .lineStyle(StrokeStyle(lineWidth: 2.5, lineCap: .round, lineJoin: .round))
                 }
@@ -207,7 +190,7 @@ struct ProgressChartView: View {
                     }
                     if let plotAnchor = proxy.plotFrame {
                         let plot = geo[plotAnchor]
-                        ForEach(Array(friends.enumerated()), id: \.element.id) { index, friend in
+                        ForEach(friends) { friend in
                             if let sample = friend.samples.last, !friend.name.isEmpty,
                                let plotPoint = proxy.position(for: (x: sample.date, y: sample.steps)) {
                                 let x = plot.minX + plotPoint.x
@@ -215,7 +198,7 @@ struct ProgressChartView: View {
                                 let placed = FriendPlotLabel.placement(name: friend.name, fontSize: 12, x: x, plot: plot)
                                 FriendPlotLabel(
                                     name: friend.name,
-                                    color: Palette.friendColor(index),
+                                    color: Palette.friendColor(friend.colorIndex),
                                     onRight: placed.onRight,
                                     width: placed.width
                                 )
@@ -523,6 +506,11 @@ private struct FriendPlotLabel: View {
     }
 }
 
+enum ChartHold {
+    static var active = false
+    static let changed = Notification.Name("steps.chartHoldChanged")
+}
+
 private struct ScrubSurface: UIViewRepresentable {
     var haptics: ChartHapticPlayer
     var onPress: (CGFloat) -> Void
@@ -541,9 +529,10 @@ private struct ScrubSurface: UIViewRepresentable {
             target: context.coordinator,
             action: #selector(Coordinator.handle(_:))
         )
-        press.minimumPressDuration = 0
-        press.allowableMovement = .greatestFiniteMagnitude
+        press.minimumPressDuration = 0.28
+        press.allowableMovement = 18
         press.cancelsTouchesInView = false
+        press.delegate = context.coordinator
         view.addGestureRecognizer(press)
         context.coordinator.haptics.start()
         return view
@@ -556,13 +545,14 @@ private struct ScrubSurface: UIViewRepresentable {
         context.coordinator.onEnd = onEnd
     }
 
-    final class Coordinator: NSObject {
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
         var haptics: ChartHapticPlayer
         var onPress: (CGFloat) -> Void
         var onMove: (CGFloat) -> Bool
         var onEnd: () -> Void
         private let impact = UIImpactFeedbackGenerator(style: .heavy)
         private let selection = UISelectionFeedbackGenerator()
+        private var armed = false
 
         init(
             haptics: ChartHapticPlayer,
@@ -579,22 +569,38 @@ private struct ScrubSurface: UIViewRepresentable {
             selection.prepare()
         }
 
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            true
+        }
+
         @objc func handle(_ gesture: UILongPressGestureRecognizer) {
-            let x = gesture.location(in: gesture.view).x
+            let point = gesture.location(in: gesture.view)
             switch gesture.state {
             case .began:
+                armed = true
+                ChartHold.active = true
+                NotificationCenter.default.post(name: ChartHold.changed, object: nil)
                 impact.impactOccurred(intensity: 1)
                 impact.prepare()
                 haptics.press()
-                onPress(x)
+                onPress(point.x)
             case .changed:
-                if onMove(x) {
+                guard armed else { return }
+                if onMove(point.x) {
                     selection.selectionChanged()
                     selection.prepare()
                     haptics.tick()
                 }
             case .ended, .cancelled, .failed:
-                onEnd()
+                let wasArmed = armed
+                armed = false
+                ChartHold.active = false
+                if wasArmed {
+                    onEnd()
+                }
             default:
                 break
             }

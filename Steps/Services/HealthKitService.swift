@@ -86,6 +86,31 @@ final class HealthKitService {
         }
     }
 
+    func dailyStepCounts(from start: Date, to end: Date) async -> [Date: Int] {
+        guard let type = HKQuantityType.quantityType(forIdentifier: .stepCount) else { return [:] }
+        let anchor = Calendar.current.startOfDay(for: start)
+        let interval = DateComponents(day: 1)
+        let predicate = HKQuery.predicateForSamples(withStart: start, end: end, options: .strictStartDate)
+        return await withCheckedContinuation { continuation in
+            let query = HKStatisticsCollectionQuery(
+                quantityType: type,
+                quantitySamplePredicate: predicate,
+                options: .cumulativeSum,
+                anchorDate: anchor,
+                intervalComponents: interval
+            )
+            query.initialResultsHandler = { _, collection, _ in
+                var totals: [Date: Int] = [:]
+                collection?.enumerateStatistics(from: start, to: end) { statistic, _ in
+                    let steps = Int(statistic.sumQuantity()?.doubleValue(for: .count()) ?? 0)
+                    totals[Calendar.current.startOfDay(for: statistic.startDate)] = steps
+                }
+                continuation.resume(returning: totals)
+            }
+            store.execute(query)
+        }
+    }
+
     private func sum(
         _ identifier: HKQuantityTypeIdentifier,
         unit: HKUnit,

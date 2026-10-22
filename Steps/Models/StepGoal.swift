@@ -46,3 +46,21 @@ enum StepGoal {
         return goal.formatted(.number.grouping(.automatic))
     }
 }
+
+enum StepSource {
+    static let key = "steps.countAllDevices"
+
+    /// Missing value means every device. The pedometer path is the opt-in.
+    static func countsAll() -> Bool {
+        let defaults = UserDefaults(suiteName: StepGoal.suite) ?? .standard
+        guard defaults.object(forKey: key) != nil else { return true }
+        return defaults.bool(forKey: key)
+    }
+
+    static func save(countsAll: Bool) {
+        let defaults = UserDefaults(suiteName: StepGoal.suite) ?? .standard
+        defaults.set(countsAll, forKey: key)
+        defaults.synchronize()
+        WidgetCenter.shared.reloadAllTimelines()
+    }
+}

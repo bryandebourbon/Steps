@@ -109,6 +109,28 @@ final class PedometerService {
         return samples
     }
 
+    nonisolated static func dailyStepCounts(ending today: Date = Date()) async -> [Date: Int] {
+        let calendar = Calendar.current
+        let todayStart = calendar.startOfDay(for: today)
+        var totals: [Date: Int] = [:]
+        await withTaskGroup(of: (Date, Int)?.self) { group in
+            for offset in 0..<7 {
+                guard let start = calendar.date(byAdding: .day, value: -offset, to: todayStart) else { continue }
+                let end = offset == 0 ? Date() : (calendar.date(byAdding: .day, value: 1, to: start) ?? start)
+                group.addTask {
+                    let pedometer = CMPedometer()
+                    guard CMPedometer.isStepCountingAvailable() else { return nil }
+                    guard let count = await steps(on: pedometer, from: start, to: end) else { return nil }
+                    return (start, count)
+                }
+            }
+            for await item in group {
+                if let item { totals[item.0] = item.1 }
+            }
+        }
+        return totals
+    }
+
     private nonisolated static func cumulativeDay(start: Date, minutes: [Int]) async -> [Int]? {
         let pedometer = CMPedometer()
         guard CMPedometer.isStepCountingAvailable() else { return nil }
