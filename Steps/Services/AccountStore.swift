@@ -1,6 +1,7 @@
 import AuthenticationServices
 import Foundation
 import UIKit
+import WidgetKit
 
 @MainActor
 @Observable
@@ -31,6 +32,7 @@ final class AccountStore {
     private static let userKey = "steps.account.userID"
     private static let nameKey = "steps.account.name"
     private static let emailKey = "steps.account.email"
+    private static let pickedPhotoKey = "steps.account.didPickPhoto"
 
     init() {
         userID = defaults.string(forKey: Self.userKey)
@@ -39,6 +41,14 @@ final class AccountStore {
         if userID != nil {
             loadPhoto()
         }
+        if defaults.object(forKey: Self.pickedPhotoKey) == nil, photo != nil {
+            defaults.set(true, forKey: Self.pickedPhotoKey)
+        }
+    }
+
+    /// True after this person chooses their own photo. An assigned friend photo can replace anything else.
+    var didPickPhoto: Bool {
+        defaults.bool(forKey: Self.pickedPhotoKey)
     }
 
     /// GRID checks the stored Apple ID on launch and keeps the session if Apple doesn't answer in time.
@@ -83,12 +93,15 @@ final class AccountStore {
         defaults.removeObject(forKey: Self.userKey)
         defaults.removeObject(forKey: Self.emailKey)
         defaults.removeObject(forKey: Self.nameKey)
+        defaults.removeObject(forKey: Self.pickedPhotoKey)
         try? FileManager.default.removeItem(at: Self.photoURL)
+        publishWidgetPhoto()
         profileToken += 1
     }
 
     func setPhoto(_ image: UIImage) {
         guard let data = AccountPhoto.jpegData(from: image) else { return }
+        defaults.set(true, forKey: Self.pickedPhotoKey)
         photoData = data
         photo = UIImage(data: data)
         try? FileManager.default.createDirectory(
@@ -96,11 +109,12 @@ final class AccountStore {
             withIntermediateDirectories: true
         )
         try? data.write(to: Self.photoURL, options: .atomic)
+        publishWidgetPhoto()
         profileToken += 1
     }
 
     func adoptCloudPhoto(_ image: UIImage) {
-        guard photo == nil, let data = AccountPhoto.jpegData(from: image) else { return }
+        guard !didPickPhoto, let data = AccountPhoto.jpegData(from: image) else { return }
         photoData = data
         photo = UIImage(data: data)
         try? FileManager.default.createDirectory(
@@ -108,6 +122,7 @@ final class AccountStore {
             withIntermediateDirectories: true
         )
         try? data.write(to: Self.photoURL, options: .atomic)
+        publishWidgetPhoto()
     }
 
     func touchProfile() {
@@ -119,6 +134,17 @@ final class AccountStore {
         guard let data = try? Data(contentsOf: Self.photoURL), let image = UIImage(data: data) else { return }
         photoData = data
         photo = image
+        publishWidgetPhoto()
+    }
+
+    private func publishWidgetPhoto() {
+        let shared = UserDefaults(suiteName: "group.com.bryandebourbon.steps")
+        if let photo, let data = AccountPhoto.cloudJPEG(from: photo) {
+            shared?.set(data, forKey: "steps.widget.userPhoto")
+        } else {
+            shared?.removeObject(forKey: "steps.widget.userPhoto")
+        }
+        WidgetCenter.shared.reloadAllTimelines()
     }
 
     private static var photoURL: URL {

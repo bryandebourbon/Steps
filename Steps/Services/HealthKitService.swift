@@ -86,8 +86,10 @@ final class HealthKitService {
         }
     }
 
-    func dailyStepCounts(from start: Date, to end: Date) async -> [Date: Int] {
-        guard let type = HKQuantityType.quantityType(forIdentifier: .stepCount) else { return [:] }
+    /// Nil means the read failed. An empty dictionary is not used for that, so a locked
+    /// phone cannot be mistaken for a week of zero steps.
+    func dailyStepCounts(from start: Date, to end: Date) async -> [Date: Int]? {
+        guard let type = HKQuantityType.quantityType(forIdentifier: .stepCount) else { return nil }
         let anchor = Calendar.current.startOfDay(for: start)
         let interval = DateComponents(day: 1)
         let predicate = HKQuery.predicateForSamples(withStart: start, end: end, options: .strictStartDate)
@@ -99,9 +101,13 @@ final class HealthKitService {
                 anchorDate: anchor,
                 intervalComponents: interval
             )
-            query.initialResultsHandler = { _, collection, _ in
+            query.initialResultsHandler = { _, collection, error in
+                guard error == nil, let collection else {
+                    continuation.resume(returning: nil)
+                    return
+                }
                 var totals: [Date: Int] = [:]
-                collection?.enumerateStatistics(from: start, to: end) { statistic, _ in
+                collection.enumerateStatistics(from: start, to: end) { statistic, _ in
                     let steps = Int(statistic.sumQuantity()?.doubleValue(for: .count()) ?? 0)
                     totals[Calendar.current.startOfDay(for: statistic.startDate)] = steps
                 }

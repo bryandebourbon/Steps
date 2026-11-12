@@ -1,5 +1,7 @@
+import CloudKit
 import SwiftUI
 import UIKit
+import UserNotifications
 
 @main
 struct StepsApp: App {
@@ -19,19 +21,39 @@ struct StepsApp: App {
     }
 }
 
-final class StepsAppDelegate: NSObject, UIApplicationDelegate {
+final class StepsAppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {
     func application(
         _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
+        UNUserNotificationCenter.current().delegate = self
         application.registerForRemoteNotifications()
         return true
+    }
+
+    func applicationDidBecomeActive(_ application: UIApplication) {
+        Task {
+            let settings = await UNUserNotificationCenter.current().notificationSettings()
+            if settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional {
+                application.registerForRemoteNotifications()
+            }
+            await FriendStore.shared.refreshNudgeDelivery()
+        }
+    }
+
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification
+    ) async -> UNNotificationPresentationOptions {
+        FriendStore.shared.noteRemoteNudge(notification.request.content.userInfo, displayed: true)
+        return [.banner, .sound]
     }
 
     func application(
         _ application: UIApplication,
         didReceiveRemoteNotification userInfo: [AnyHashable: Any]
     ) async -> UIBackgroundFetchResult {
+        FriendStore.shared.noteRemoteNudge(userInfo, displayed: false)
         await FriendStore.shared.refresh()
         return .newData
     }

@@ -12,13 +12,27 @@ struct ProgressChartView: View {
     var friends: [FriendCurve] = []
     var goal: Int = 20_000
     var userName: String = ""
+    var userPhoto: UIImage? = nil
+    var portraits: [String: UIImage] = [:]
     var onBegin: (Date) -> Void
     var onChange: (Date) -> Void
     var onEnd: () -> Void
+    var onNudge: (String) async -> Bool = { _ in false }
 
     @State private var lastTickIndex: Int?
     @State private var haptics = ChartHapticPlayer()
     @State private var banner: TenKBannerPlacement?
+    @State private var selectedPerson: String?
+    @State private var nudgeLabel = "Push and hold to nudge"
+    @State private var nudgeBusy = false
+    @AppStorage("steps.chart.portraitDiameter") private var portraitDiameter = 40
+
+    private let youID = "you"
+    private static let minPortrait = 24
+    private static let maxPortrait = 80
+    private static let portraitStep = 4
+
+    private var portraitSize: CGFloat { CGFloat(portraitDiameter) }
 
     private var focus: TrackPoint? {
         if let scrubDate {
@@ -32,6 +46,12 @@ struct ProgressChartView: View {
         return day.averageSteps(at: focus.date)
     }
 
+    private func shortName(_ name: String) -> String {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count > 7 else { return trimmed }
+        return String(trimmed.prefix(7))
+    }
+
     private var comparison: (text: String, isBehind: Bool) {
         Formatters.percentVsAverage(
             actual: focus?.cumulativeSteps ?? day.stats.steps,
@@ -41,12 +61,28 @@ struct ProgressChartView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                Image(systemName: comparison.isBehind ? "arrow.down.circle.fill" : "arrow.up.circle.fill")
-                Text(comparison.text)
-                    .font(.system(size: 15, weight: .semibold))
+            FlowRow(spacing: 12, lineSpacing: 6) {
+                HStack(spacing: 8) {
+                    Image(systemName: comparison.isBehind ? "arrow.down.circle.fill" : "arrow.up.circle.fill")
+                    Text(comparison.text)
+                        .font(.system(size: 15, weight: .semibold))
+                        .lineLimit(1)
+                }
+                .foregroundStyle(comparison.isBehind ? Palette.behind : Palette.ahead)
+
+                ForEach(friends) { friend in
+                    HStack(alignment: .firstTextBaseline, spacing: 5) {
+                        Circle()
+                            .fill(Palette.friendColor(friend.colorIndex))
+                            .frame(width: 7, height: 7)
+                            .alignmentGuide(.firstTextBaseline) { $0.height * 0.8 }
+                        Text("\(shortName(friend.name)) \(Formatters.steps(friend.steps))")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(Palette.friendColor(friend.colorIndex))
+                            .lineLimit(1)
+                    }
+                }
             }
-            .foregroundStyle(comparison.isBehind ? Palette.behind : Palette.ahead)
 
             chart
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -133,17 +169,7 @@ struct ProgressChartView: View {
         }
         .chartXScale(domain: day.startOfDay...day.endOfDay)
         .chartYScale(domain: 0...goalCeiling)
-        .chartXAxis {
-            AxisMarks(values: axisTimes) { value in
-                AxisValueLabel {
-                    if let date = value.as(Date.self) {
-                        Text(axisLabel(for: date))
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(Color.white.opacity(0.55))
-                    }
-                }
-            }
-        }
+        .chartXAxis(.hidden)
         .chartYAxis {
             AxisMarks(position: .trailing, values: goalMarks) { value in
                 if value.as(Int.self) == goal {
@@ -188,47 +214,6 @@ struct ProgressChartView: View {
                             .position(point)
                             .allowsHitTesting(false)
                     }
-                    if let plotAnchor = proxy.plotFrame {
-                        let plot = geo[plotAnchor]
-                        ForEach(friends) { friend in
-                            if let sample = friend.samples.last, !friend.name.isEmpty,
-                               let plotPoint = proxy.position(for: (x: sample.date, y: sample.steps)) {
-                                let x = plot.minX + plotPoint.x
-                                let y = plot.minY + plotPoint.y
-                                let placed = FriendPlotLabel.placement(name: friend.name, fontSize: 12, x: x, plot: plot)
-                                FriendPlotLabel(
-                                    name: friend.name,
-                                    color: Palette.friendColor(friend.colorIndex),
-                                    onRight: placed.onRight,
-                                    width: placed.width
-                                )
-                                .position(
-                                    x: placed.onRight ? x + placed.width / 2 : x - placed.width / 2,
-                                    y: y
-                                )
-                                .allowsHitTesting(false)
-                            }
-                        }
-                        if !userName.isEmpty, let point = day.points.last,
-                           let plotPoint = proxy.position(for: (x: point.date, y: point.cumulativeSteps)) {
-                            let x = plot.minX + plotPoint.x
-                            let y = plot.minY + plotPoint.y
-                            let placed = FriendPlotLabel.placement(name: userName, fontSize: 12, x: x, plot: plot)
-                            FriendPlotLabel(
-                                name: userName,
-                                color: .white,
-                                onRight: placed.onRight,
-                                width: placed.width,
-                                shadowed: true
-                            )
-                            .position(
-                                x: placed.onRight ? x + placed.width / 2 : x - placed.width / 2,
-                                y: y
-                            )
-                            .zIndex(1)
-                            .allowsHitTesting(false)
-                        }
-                    }
                     ScrubSurface(
                 haptics: haptics,
                 onPress: { x in
@@ -251,13 +236,194 @@ struct ProgressChartView: View {
                     onEnd()
                 }
                     )
+                    if let plotAnchor = proxy.plotFrame {
+                        personMarks(proxy: proxy, plot: geo[plotAnchor])
+                    }
                 }
                 .preference(key: TenKOriginKey.self, value: tenKOrigin(proxy: proxy, geo: geo))
                 .preference(key: TenKBannerKey.self, value: bannerCenter(proxy: proxy, geo: geo))
             }
         }
         .onAppear {
+            portraitDiameter = min(max(portraitDiameter, Self.minPortrait), Self.maxPortrait)
             haptics.start()
+        }
+    }
+
+
+    @ViewBuilder
+    private func personMarks(proxy: ChartProxy, plot: CGRect) -> some View {
+        ForEach(friends) { friend in
+            if let sample = friend.samples.last, !friend.name.isEmpty,
+               let plotPoint = proxy.position(for: (x: sample.date, y: sample.steps)) {
+                let x = plot.minX + plotPoint.x
+                let y = plot.minY + plotPoint.y
+                let color = Palette.friendColor(friend.colorIndex)
+                let selected = selectedPerson == friend.id
+                if let photo = portraits[friend.id] {
+                    let placed = PlotPortraitRow.placement(diameter: portraitSize)
+                    selectableMark(
+                        id: friend.id,
+                        name: friend.name,
+                        steps: sample.steps,
+                        color: color,
+                        selected: selected,
+                        canNudge: true,
+                        x: placed.onRight ? x + placed.width / 2 : x - placed.width / 2,
+                        y: y,
+                        accessoryOffset: placed.onRight ? PlotPortraitRow.circleShift : -PlotPortraitRow.circleShift,
+                        stepsLift: PlotPortraitRow.stepsLift(diameter: portraitSize),
+                        nudgeDrop: PlotPortraitRow.nudgeDrop(diameter: portraitSize),
+                        scalesSelection: false
+                    ) {
+                        PlotPortraitRow(
+                            image: photo,
+                            color: color,
+                            diameter: portraitSize,
+                            onRight: placed.onRight,
+                            selected: selected
+                        )
+                    }
+                    .animation(.spring(response: 0.28, dampingFraction: 0.82), value: portraitDiameter)
+                    .zIndex(2)
+                } else {
+                    let placed = FriendPlotLabel.placement(name: friend.name, fontSize: 12, x: x, plot: plot)
+                    selectableMark(
+                        id: friend.id,
+                        name: friend.name,
+                        steps: sample.steps,
+                        color: color,
+                        selected: selected,
+                        canNudge: true,
+                        x: placed.onRight ? x + placed.width / 2 : x - placed.width / 2,
+                        y: y
+                    ) {
+                        FriendPlotLabel(
+                            name: friend.name,
+                            color: color,
+                            onRight: placed.onRight,
+                            width: placed.width
+                        )
+                    }
+                }
+            }
+        }
+        if let point = day.points.last,
+           let plotPoint = proxy.position(for: (x: point.date, y: point.cumulativeSteps)) {
+            let x = plot.minX + plotPoint.x
+            let y = plot.minY + plotPoint.y
+            let selected = selectedPerson == youID
+            let name = userName.isEmpty ? "You" : userName
+            if let userPhoto {
+                let placed = PlotPortraitRow.placement(diameter: portraitSize)
+                selectableMark(
+                    id: youID,
+                    name: name,
+                    steps: point.cumulativeSteps,
+                    color: .white,
+                    selected: selected,
+                    canNudge: false,
+                    x: placed.onRight ? x + placed.width / 2 : x - placed.width / 2,
+                    y: y,
+                    accessoryOffset: placed.onRight ? PlotPortraitRow.circleShift : -PlotPortraitRow.circleShift,
+                    stepsLift: PlotPortraitRow.stepsLift(diameter: portraitSize),
+                    nudgeDrop: PlotPortraitRow.nudgeDrop(diameter: portraitSize),
+                    scalesSelection: false
+                ) {
+                    PlotPortraitRow(
+                        image: userPhoto,
+                        color: .white,
+                        diameter: portraitSize,
+                        onRight: placed.onRight,
+                        selected: selected
+                    )
+                }
+                .animation(.spring(response: 0.28, dampingFraction: 0.82), value: portraitDiameter)
+                .zIndex(2)
+            } else if !userName.isEmpty {
+                let placed = FriendPlotLabel.placement(name: userName, fontSize: 12, x: x, plot: plot)
+                selectableMark(
+                    id: youID,
+                    name: name,
+                    steps: point.cumulativeSteps,
+                    color: .white,
+                    selected: selected,
+                    canNudge: false,
+                    x: placed.onRight ? x + placed.width / 2 : x - placed.width / 2,
+                    y: y
+                ) {
+                    FriendPlotLabel(
+                        name: userName,
+                        color: .white,
+                        onRight: placed.onRight,
+                        width: placed.width,
+                        shadowed: true
+                    )
+                }
+            }
+        }
+    }
+
+    private func selectableMark<Mark: View>(
+        id: String,
+        name: String,
+        steps: Int,
+        color: Color,
+        selected: Bool,
+        canNudge: Bool,
+        x: CGFloat,
+        y: CGFloat,
+        accessoryOffset: CGFloat = 0,
+        stepsLift: CGFloat = 38,
+        nudgeDrop: CGFloat = 46,
+        scalesSelection: Bool = true,
+        @ViewBuilder mark: @escaping () -> Mark
+    ) -> some View {
+        SelectablePlotMark(
+            name: name,
+            steps: steps,
+            color: color,
+            selected: selected,
+            nudgeTitle: canNudge ? nudgeLabel : nil,
+            nudgeDisabled: nudgeBusy,
+            accessoryOffset: accessoryOffset,
+            stepsLift: stepsLift,
+            nudgeDrop: nudgeDrop,
+            scalesSelection: scalesSelection,
+            onSelect: { toggleSelection(id) },
+            onHold: {
+                if selectedPerson != id {
+                    selectedPerson = id
+                    nudgeLabel = "Push and hold to nudge"
+                    nudgeBusy = false
+                }
+                sendNudge(to: id)
+            },
+            mark: mark
+        )
+        .position(x: x, y: y)
+        .zIndex(selected ? 8 : (id == youID ? 2 : 1))
+    }
+
+    private func toggleSelection(_ id: String) {
+        if selectedPerson == id {
+            selectedPerson = nil
+        } else {
+            selectedPerson = id
+            nudgeLabel = "Push and hold to nudge"
+            nudgeBusy = false
+        }
+    }
+
+    private func sendNudge(to id: String) {
+        guard id != youID, !nudgeBusy else { return }
+        nudgeBusy = true
+        nudgeLabel = "Nudging"
+        Task {
+            let ok = await onNudge(id)
+            guard selectedPerson == id else { return }
+            nudgeBusy = false
+            nudgeLabel = ok ? "Sent" : "Try again"
         }
     }
 
@@ -289,7 +455,7 @@ struct ProgressChartView: View {
 
     private var goalMarks: [Int] {
         let quarter = max(goal / 4, 1)
-        return [0, quarter, quarter * 2, quarter * 3, goal]
+        return [quarter, quarter * 2, quarter * 3, goal]
     }
 
     /// The top of the chart is the goal, unless someone has already walked past it.
@@ -300,21 +466,6 @@ struct ProgressChartView: View {
         let peak = max(goal, mine, theirs, typical)
         if peak <= goal { return Double(goal) }
         return Double(peak) * 1.08
-    }
-
-    private var axisTimes: [Date] {
-        let start = day.startOfDay
-        let end = day.endOfDay
-        let middle = focus?.date ?? start.addingTimeInterval(18 * 3600)
-        return [start, middle, end]
-    }
-
-    private func axisLabel(for date: Date) -> String {
-        if Calendar.current.component(.hour, from: date) == 0
-            && Calendar.current.component(.minute, from: date) == 0 {
-            return "12 AM"
-        }
-        return Formatters.time.string(from: date)
     }
 
     @ViewBuilder
@@ -338,10 +489,113 @@ struct ProgressChartView: View {
 
 }
 
+struct PortraitSizeControl: View {
+    @AppStorage("steps.chart.portraitDiameter") private var portraitDiameter = 40
+    private static let minPortrait = 24
+    private static let maxPortrait = 80
+    private static let portraitStep = 4
+
+    var body: some View {
+        HStack(spacing: 0) {
+            button(systemName: "minus", label: "Smaller photos", enabled: portraitDiameter > Self.minPortrait) {
+                portraitDiameter = max(Self.minPortrait, portraitDiameter - Self.portraitStep)
+            }
+            button(systemName: "plus", label: "Larger photos", enabled: portraitDiameter < Self.maxPortrait) {
+                portraitDiameter = min(Self.maxPortrait, portraitDiameter + Self.portraitStep)
+            }
+        }
+        .padding(2)
+        .background(Color.black.opacity(0.82), in: Capsule())
+        .overlay(Capsule().stroke(Color.white.opacity(0.35), lineWidth: 1))
+        .accessibilityElement(children: .contain)
+    }
+
+    private func button(
+        systemName: String,
+        label: String,
+        enabled: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Image(systemName: systemName)
+                .font(.system(size: 13, weight: .bold))
+                .frame(width: 32, height: 28)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(Color.white.opacity(enabled ? 1 : 0.28))
+        .disabled(!enabled)
+        .accessibilityLabel(label)
+    }
+}
+
 private struct TenKBannerPlacement: Equatable {
     var sourceX: CGFloat
     var sourceY: CGFloat
     var restY: CGFloat
+}
+
+/// Places each name-and-steps pill on the same line until it would pass the edge, then starts another line.
+private struct FlowRow: Layout {
+    var spacing: CGFloat
+    var lineSpacing: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxWidth = proposal.width ?? .greatestFiniteMagnitude
+        let rows = rows(maxWidth: maxWidth, subviews: subviews)
+        let height = rows.reduce(0) { $0 + $1.height } + lineSpacing * CGFloat(max(rows.count - 1, 0))
+        let width = proposal.width ?? (rows.map(\.width).max() ?? 0)
+        return CGSize(width: width, height: height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let rows = rows(maxWidth: bounds.width, subviews: subviews)
+        var y = bounds.minY
+        var index = 0
+        for row in rows {
+            var x = bounds.minX
+            for size in row.sizes {
+                subviews[index].place(
+                    at: CGPoint(x: x, y: y + (row.height - size.height) / 2),
+                    anchor: .topLeading,
+                    proposal: ProposedViewSize(width: size.width, height: size.height)
+                )
+                x += size.width + spacing
+                index += 1
+            }
+            y += row.height + lineSpacing
+        }
+    }
+
+    private struct Row {
+        var sizes: [CGSize] = []
+        var width: CGFloat = 0
+        var height: CGFloat = 0
+    }
+
+    private func rows(maxWidth: CGFloat, subviews: Subviews) -> [Row] {
+        var result: [Row] = []
+        var current = Row()
+        for subview in subviews {
+            var size = subview.sizeThatFits(.unspecified)
+            if size.width > maxWidth {
+                size = subview.sizeThatFits(ProposedViewSize(width: maxWidth, height: nil))
+                size.width = min(size.width, maxWidth)
+            }
+            let used = current.sizes.isEmpty ? size.width : current.width + spacing + size.width
+            if !current.sizes.isEmpty, used > maxWidth {
+                result.append(current)
+                current = Row()
+            }
+            current.width = current.sizes.isEmpty ? size.width : current.width + spacing + size.width
+            current.height = max(current.height, size.height)
+            current.sizes.append(size)
+        }
+        if !current.sizes.isEmpty {
+            result.append(current)
+        }
+        return result
+    }
 }
 
 private struct TenKBannerKey: PreferenceKey {
@@ -443,6 +697,150 @@ private struct TenKMarker: View {
                 pulse = true
             }
         }
+    }
+}
+
+private struct SelectablePlotMark<Mark: View>: View {
+    var name: String
+    var steps: Int
+    var color: Color
+    var selected: Bool
+    var nudgeTitle: String?
+    var nudgeDisabled: Bool
+    var accessoryOffset: CGFloat = 0
+    var stepsLift: CGFloat = 38
+    var nudgeDrop: CGFloat = 46
+    var scalesSelection: Bool = true
+    var onSelect: () -> Void
+    var onHold: () -> Void
+    @ViewBuilder var mark: () -> Mark
+
+    var body: some View {
+        ZStack {
+            mark()
+                .scaleEffect(selected && scalesSelection ? 1.5 : 1)
+            if selected {
+                Text(Formatters.steps(steps))
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundStyle(color)
+                    .shadow(color: .black.opacity(0.9), radius: 3, y: 1)
+                    .fixedSize()
+                    .offset(x: accessoryOffset, y: -stepsLift)
+                    .allowsHitTesting(false)
+                if let nudgeTitle {
+                    Text(nudgeTitle)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.black)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(color, in: Capsule())
+                        .fixedSize()
+                        .offset(x: accessoryOffset, y: nudgeDrop)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+            }
+        }
+        .frame(minWidth: 88, minHeight: selected ? max(140, stepsLift + abs(nudgeDrop) + 28) : 52)
+        .contentShape(Rectangle())
+        .onTapGesture(perform: onSelect)
+        .onLongPressGesture(minimumDuration: 0.45) {
+            guard nudgeTitle != nil, !nudgeDisabled else { return }
+            onHold()
+        }
+        .accessibilityAddTraits(.isButton)
+        .accessibilityLabel(selected ? "\(name), \(Formatters.steps(steps)) steps" : "Select \(name)")
+        .accessibilityHint(nudgeTitle == nil ? "" : "Push and hold to nudge")
+        .modifier(NudgeAccess(enabled: nudgeTitle != nil && !nudgeDisabled, action: onHold))
+        .animation(.spring(response: 0.32, dampingFraction: 0.78), value: selected)
+    }
+}
+
+private struct NudgeAccess: ViewModifier {
+    var enabled: Bool
+    var action: () -> Void
+
+    func body(content: Content) -> some View {
+        if enabled {
+            content.accessibilityAction(named: Text("Nudge"), action)
+        } else {
+            content
+        }
+    }
+}
+
+private struct PlotPortrait: View {
+    var image: UIImage
+    var color: Color
+    var diameter: CGFloat
+
+    var body: some View {
+        Image(uiImage: image)
+            .resizable()
+            .scaledToFill()
+            .frame(width: diameter, height: diameter)
+            .clipShape(Circle())
+            .overlay(Circle().stroke(color, lineWidth: 2))
+            .shadow(color: .black.opacity(0.55), radius: 2, y: 1)
+    }
+}
+
+/// Dash, then the photo, so the circle sits clear of the latest point on the line.
+private struct PlotPortraitRow: View {
+    static let dashLength: CGFloat = 12
+    static let gap: CGFloat = 4
+    /// How far the circle's center sits from the center of the dash-plus-circle row.
+    static var circleShift: CGFloat { (dashLength + gap) / 2 }
+
+    var image: UIImage
+    var color: Color
+    var diameter: CGFloat
+    var onRight: Bool
+    var selected: Bool
+
+    var body: some View {
+        HStack(spacing: Self.gap) {
+            if onRight {
+                dash
+                portrait
+            } else {
+                portrait
+                dash
+            }
+        }
+    }
+
+    private var portrait: some View {
+        PlotPortrait(image: image, color: color, diameter: diameter)
+            .scaleEffect(selected ? 1.5 : 1)
+    }
+
+    private var dash: some View {
+        Capsule()
+            .fill(color)
+            .frame(width: Self.dashLength, height: 2)
+    }
+
+    static func rowWidth(diameter: CGFloat) -> CGFloat { dashLength + gap + diameter }
+
+    /// Selected photos draw at 1.5×. The step count sits above the nudge, and the nudge sits between that count and the circle.
+    static func stepsLift(diameter: CGFloat) -> CGFloat {
+        let circleTop = diameter * 0.75
+        return circleTop + 6 + nudgeHeight + 6 + numberHeight / 2
+    }
+
+    static func nudgeDrop(diameter: CGFloat) -> CGFloat {
+        let circleTop = diameter * 0.75
+        return -(circleTop + 6 + nudgeHeight / 2)
+    }
+
+    private static let nudgeHeight: CGFloat = 24
+    private static let numberHeight: CGFloat = 16
+
+    /// Photos stay to the right of the point, even when that lays them over the step axis.
+    static func placement(diameter: CGFloat) -> (onRight: Bool, width: CGFloat) {
+        (true, rowWidth(diameter: diameter))
     }
 }
 

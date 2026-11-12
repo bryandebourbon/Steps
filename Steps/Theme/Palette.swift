@@ -81,6 +81,6 @@ enum Formatters {
             return ("Even with average", false)
         }
         let signed = percent > 0 ? "+\(percent)%" : "\(percent)%"
-        return ("\(signed) vs. average", percent < 0)
+        return ("\(signed) vs avg", percent < 0)
     }
 }

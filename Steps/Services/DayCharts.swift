@@ -15,27 +15,44 @@ enum DayCharts {
     static let recordType = "DayChart"
 
     private static let container = CKContainer(identifier: "iCloud.com.bryandebourbon.steps")
-    private static var lastSaved: [String: String] = [:]
+    private static let savedKey = "steps.daycharts.saved"
+    private static var lastSaved: [String: String] = DayCharts.storedCurves()
 
     static func recordName(code: String, day: String) -> String {
         "\(code)#\(day)"
     }
 
     /// Writes this phone's last 7 day charts. Today is refreshed; older days are filled once.
+    /// The returned curves are also stored on the Walker record, which is what friends already read.
     @MainActor
-    static func publishRecent(code: String, countAll: Bool) async {
-        guard let code = FriendCode.normalize(code) else { return }
+    static func publishRecent(code: String, countAll: Bool) async -> [String: String] {
+        guard let code = FriendCode.normalize(code) else { return [:] }
         let calendar = Calendar.current
         let today = calendar.startOfDay(for: Date())
+        var curves: [String: String] = [:]
         for offset in 0..<7 {
             guard let day = calendar.date(byAdding: .day, value: -offset, to: today) else { continue }
-            await publish(code: code, day: day, countAll: countAll, force: offset == 0)
+            let key = dayKey(day)
+            // Today and yesterday can still change. Older curves stay on disk.
+            if let encoded = await publish(code: code, day: day, countAll: countAll, force: offset <= 1) {
+                curves[key] = encoded
+            }
         }
         if let expired = calendar.date(byAdding: .day, value: -7, to: today) {
             let name = recordName(code: code, day: dayKey(expired))
             _ = try? await container.publicCloudDatabase.deleteRecord(withID: CKRecord.ID(recordName: name))
-            lastSaved[name] = nil
+            remember(name, curve: nil)
         }
+        return curves
+    }
+
+    /// A stored minute:steps curve placed on `day` in `zone`.
+    static func samples(encoded: String, day: String, zone: TimeZone) -> [FriendSample] {
+        let cleaned = WeekSteps.AccountBlob.steps(from: encoded)
+        guard let start = startOfDay(day, zone: zone) else { return [] }
+        let points = decode(cleaned, start: start)
+        guard points.contains(where: { $0.steps > 0 }) else { return [] }
+        return points
     }
 
     @MainActor
@@ -90,18 +107,10 @@ enum DayCharts {
             }
         }
         guard !ids.isEmpty else { return [] }
-        let fetched: [CKRecord.ID: Result<CKRecord, Error>]
-        do {
-            fetched = try await container.publicCloudDatabase.records(
-                for: ids,
-                desiredKeys: ["samples", "steps", "day"]
-            )
-        } catch {
-            return []
-        }
+        let fetched = await fetchCharts(ids)
         var grouped: [String: FriendChartWeek] = [:]
-        for (id, result) in fetched {
-            guard case .success(let record) = result, let pair = owner[id] else { continue }
+        for (id, record) in fetched {
+            guard let pair = owner[id] else { continue }
             let start = calendar.startOfDay(for: pair.1)
             let steps = (record["steps"] as? NSNumber)?.intValue ?? 0
             let samples = (record["samples"] as? String).map { decode($0, start: start) } ?? []
@@ -143,20 +152,19 @@ enum DayCharts {
     }
 
     @MainActor
-    private static func publish(code: String, day: Date, countAll: Bool, force: Bool) async {
+    private static func publish(code: String, day: Date, countAll: Bool, force: Bool) async -> String? {
         let key = dayKey(day)
         let name = recordName(code: code, day: key)
-        if !force, lastSaved[name] != nil { return }
+        if !force, let saved = lastSaved[name], peak(saved) > 0 { return saved }
         let start = Calendar.current.startOfDay(for: day)
         let end = Calendar.current.isDateInToday(start)
             ? Date()
             : Calendar.current.date(byAdding: .day, value: 1, to: start) ?? start
         let deltas = await buckets(from: start, to: end, countAll: countAll)
         let encoded = encode(start: start, deltas: deltas)
-        if !force, lastSaved[name] == encoded { return }
-        let steps = encoded.split(separator: ",").compactMap { part -> Int? in
-            Int(part.split(separator: ":").last ?? "")
-        }.max() ?? 0
+        let steps = peak(encoded)
+        guard steps > 0 else { return nil }
+        if !force, lastSaved[name] == encoded { return encoded }
         let database = container.publicCloudDatabase
         let recordID = CKRecord.ID(recordName: name)
         let record: CKRecord
@@ -165,7 +173,7 @@ enum DayCharts {
         } catch let error as CKError where error.code == .unknownItem {
             record = CKRecord(recordType: recordType, recordID: recordID)
         } catch {
-            return
+            return encoded
         }
         record["code"] = code as NSString
         record["day"] = key as NSString
@@ -174,10 +182,61 @@ enum DayCharts {
         record["steps"] = NSNumber(value: steps)
         do {
             _ = try await database.save(record)
-            lastSaved[name] = encoded
+            remember(name, curve: encoded)
         } catch {
-            return
+            return encoded
         }
+        return encoded
+    }
+
+    private static func storedCurves() -> [String: String] {
+        guard let data = UserDefaults.standard.data(forKey: savedKey),
+              let stored = try? JSONDecoder().decode([String: String].self, from: data) else { return [:] }
+        return stored
+    }
+
+    private static func remember(_ name: String, curve: String?) {
+        if let curve {
+            lastSaved[name] = curve
+        } else {
+            lastSaved.removeValue(forKey: name)
+        }
+        guard let data = try? JSONEncoder().encode(lastSaved) else { return }
+        UserDefaults.standard.set(data, forKey: savedKey)
+    }
+
+    /// Missing days are normal. One absent row must not throw away the days that did save.
+    private static func fetchCharts(_ ids: [CKRecord.ID]) async -> [CKRecord.ID: CKRecord] {
+        let box = ChartRecordBox()
+        let database = container.publicCloudDatabase
+        return await withCheckedContinuation { continuation in
+            let operation = CKFetchRecordsOperation(recordIDs: ids)
+            operation.desiredKeys = ["samples", "steps", "day"]
+            operation.perRecordResultBlock = { id, result in
+                if case .success(let record) = result {
+                    box.add(id, record)
+                }
+            }
+            operation.fetchRecordsResultBlock = { _ in
+                continuation.resume(returning: box.records)
+            }
+            database.add(operation)
+        }
+    }
+
+    private static func peak(_ encoded: String) -> Int {
+        encoded.split(separator: ",").compactMap { part -> Int? in
+            Int(part.split(separator: ":").last ?? "")
+        }.max() ?? 0
+    }
+
+    private static func startOfDay(_ key: String, zone: TimeZone) -> Date? {
+        let formatter = DateFormatter()
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = zone
+        formatter.dateFormat = "yyyy-MM-dd"
+        return formatter.date(from: key)
     }
 
     private static func samples(code: String, day: String, start: Date) async -> [FriendSample]? {
@@ -279,5 +338,22 @@ enum DayCharts {
         formatter.timeZone = TimeZone.current
         formatter.dateFormat = "yyyy-MM-dd"
         return formatter.string(from: date)
+    }
+}
+
+private final class ChartRecordBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: [CKRecord.ID: CKRecord] = [:]
+
+    func add(_ id: CKRecord.ID, _ record: CKRecord) {
+        lock.lock()
+        stored[id] = record
+        lock.unlock()
+    }
+
+    var records: [CKRecord.ID: CKRecord] {
+        lock.lock()
+        defer { lock.unlock() }
+        return stored
     }
 }

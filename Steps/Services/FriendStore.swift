@@ -3,6 +3,7 @@ import CoreImage
 import Foundation
 import Observation
 import UIKit
+import UserNotifications
 import WidgetKit
 
 struct FriendSample: Identifiable, Equatable {
@@ -18,6 +19,11 @@ struct FriendCurve: Identifiable, Equatable {
     var samples: [FriendSample]
 
     var steps: Int { samples.last?.steps ?? 0 }
+}
+
+struct FriendHistory: Equatable {
+    var totals: [DaySteps] = []
+    var curves: [String: [FriendSample]] = [:]
 }
 
 private struct CachedCurve: Codable {
@@ -37,12 +43,29 @@ private struct WidgetFriendSnapshot: Codable {
     var colorIndex: Int
     var offsets: [TimeInterval]
     var steps: [Int]
+    var photo: Data? = nil
+    var weekKeys: [String]? = nil
+    var weekSteps: [Int]? = nil
+    var savedDay: String? = nil
 }
 
 private struct SavedFriend: Codable, Equatable {
     var code: String
     var name: String
     var colorIndex: Int
+}
+
+struct FriendFolder: Codable, Identifiable, Equatable {
+    var id: String
+    var name: String
+    var kind: Kind
+    var codes: [String]
+
+    enum Kind: String, Codable {
+        case family
+        case friends
+        case custom
+    }
 }
 
 @MainActor
@@ -52,7 +75,13 @@ final class FriendStore {
     static let friendLimit = 5
 
     private(set) var friends: [FriendCurve] = []
+    /// Past days already shared on each friend's Walker record, plus any DayChart rows.
+    private(set) var pastDays: [String: FriendHistory] = [:] {
+        didSet { saveWeekTotals() }
+    }
     private(set) var message: String?
+    /// Set when this phone will not show a nudge until Steps is opened.
+    private(set) var nudgeDeliveryNote: String?
     var displayName: String {
         didSet {
             defaults.set(displayName, forKey: Self.nameKey)
@@ -73,6 +102,14 @@ final class FriendStore {
         didSet {
             guard showOnWidget != oldValue else { return }
             publishWidgetFriends()
+        }
+    }
+
+    private(set) var folders: [FriendFolder] = []
+    var selectedFolderID: String? {
+        didSet {
+            guard selectedFolderID != oldValue else { return }
+            defaults.set(selectedFolderID, forKey: Self.selectedFolderKey)
         }
     }
 
@@ -99,6 +136,9 @@ final class FriendStore {
     private var directoryCache: [MemberProfile] = []
     private var directoryCachedAt = Date.distantPast
     private var photoMisses = Set<String>()
+    private var nudgeSubscriptionFor: String?
+    private var canonicalPhotos: [String: Data] = [:]
+    private var canonicalFetchedAt = Date.distantPast
 
     private static let nameKey = "steps.friendName"
     private static let codeKey = "steps.friendCode"
@@ -106,7 +146,16 @@ final class FriendStore {
     private static let showOnWidgetKey = "steps.widget.showFriends"
     private static let widgetFriendsKey = "steps.widget.friends"
     private static let curveKey = "steps.friendDayCache"
+    private static let weekTotalsKey = "steps.friend.weekTotals"
     private static let widgetNameKey = "steps.displayName"
+    private static let nudgeOwner = "nudge"
+    private static let seenNudgesKey = "steps.nudges.seen"
+    private static let friendPhotosKey = "steps.friendPhotos"
+    private static let foldersKey = "steps.friendFolders"
+    private static let selectedFolderKey = "steps.selectedFolder"
+    private static let widgetFoldersKey = "steps.widget.folders"
+    /// Public Walker row this account owns. Everyone reads friend photos from it.
+    private static let portraitRecordName = "portraits"
     private static let alphabet = FriendCode.alphabet
 
     init() {
@@ -124,12 +173,15 @@ final class FriendStore {
         } else {
             showOnWidget = true
         }
+        applyStoredFriendPhotos()
+        loadWeekTotals()
         if let data = defaults.data(forKey: Self.savedKey),
            let decoded = try? JSONDecoder().decode([SavedFriend].self, from: data) {
             saved = Array(decoded.prefix(Self.friendLimit))
             reloadSavedFriends()
             publishWidgetFriends()
         }
+        loadFolders()
         ubiquityObserver = NotificationCenter.default.addObserver(
             forName: NSUbiquitousKeyValueStore.didChangeExternallyNotification,
             object: ubiquitous,
@@ -143,14 +195,22 @@ final class FriendStore {
     }
 
     func start(day: WalkDay?) {
-        Task { await self.ensureIdentity() }
+        Task {
+            await self.ensureIdentity()
+            await self.ensureSubscription()
+        }
         if let day { scheduleUpload(day, force: true) }
-        Task { await ensureSubscription() }
         guard poll == nil else { return }
         poll = Task { [weak self] in
+            var ticks = 0
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 60_000_000_000)
-                await self?.refresh()
+                try? await Task.sleep(nanoseconds: 15_000_000_000)
+                ticks += 1
+                if ticks.isMultiple(of: 4) {
+                    await self?.refresh()
+                } else {
+                    await self?.deliverRecentNudges()
+                }
             }
         }
     }
@@ -338,6 +398,7 @@ final class FriendStore {
         identityReady = true
         pushIdentityToICloud()
         _ = await ensurePublicRecord()
+        await ensureNudgeSubscription()
     }
 
     private func applyAccount(code remote: String, name: String?, friendsData: Data?) {
@@ -361,7 +422,10 @@ final class FriendStore {
         guard identityReady else { return }
         guard let remote = FriendCode.normalize(ubiquitous.string(forKey: Self.codeKey) ?? "") else { return }
         applyAccount(code: remote, name: ubiquitous.string(forKey: Self.nameKey), friendsData: ubiquitous.data(forKey: Self.savedKey))
-        Task { _ = await self.ensurePublicRecord() }
+        Task {
+            _ = await self.ensurePublicRecord()
+            await self.ensureNudgeSubscription()
+        }
     }
 
     /// The account’s original code: a real name beats a code-named row, and the oldest of those wins.
@@ -403,6 +467,7 @@ final class FriendStore {
         }
         return matches.compactMap { _, result in
             guard case .success(let record) = result else { return nil }
+            guard record.recordID.recordName != Self.portraitRecordName else { return nil }
             guard record.creatorUserRecordID?.recordName == userID.recordName else { return nil }
             return record
         }
@@ -471,6 +536,10 @@ final class FriendStore {
     func remove(code: String) {
         saved.removeAll { $0.code == code }
         friends.removeAll { $0.id == code }
+        for index in folders.indices {
+            folders[index].codes.removeAll { $0 == code }
+        }
+        persistFolders()
         persistSaved()
         let start = Calendar.current.startOfDay(for: Date())
         remember(friends, day: Self.dayKey(start), start: start)
@@ -494,11 +563,14 @@ final class FriendStore {
     }
 
     func refresh() async {
+        await deliverRecentNudges()
         await pullFriendships()
+        let sharedPhotos = await canonicalFriendPhotos()
         let dayStart = Calendar.current.startOfDay(for: Date())
         let today = Self.dayKey(dayStart)
         var curves: [FriendCurve] = []
         var reachedNetwork = false
+        var history = pastDays
         for friend in saved {
             let visible = friends.first { $0.id == friend.code }?.samples ?? []
             let previous = visible.isEmpty
@@ -510,12 +582,32 @@ final class FriendStore {
                 let record = try await container.publicCloudDatabase.record(for: CKRecord.ID(recordName: friend.code))
                 reachedNetwork = true
                 name = (record["name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? friend.name
+                let ownPhoto = WeekSteps.AccountBlob.payload(from: record["samples"] as? String)?.photo
+                if let image = friendFace(code: friend.code, shared: sharedPhotos, ownPhoto: ownPhoto) {
+                    memberPhotos[friend.code] = image
+                    photoMisses.remove(friend.code)
+                }
+                let zone = (record["zone"] as? String).flatMap(TimeZone.init(identifier:)) ?? .current
                 if let encoded = record["samples"] as? String, let friendDay = record["day"] as? String {
-                    let zone = (record["zone"] as? String).flatMap(TimeZone.init(identifier:))
+                    if friendDay != today {
+                        let curve = DayCharts.samples(encoded: encoded, day: friendDay, zone: zone)
+                        if !curve.isEmpty {
+                            history = Self.storeCurve(history, code: friend.code, day: friendDay, samples: curve, zone: zone)
+                        }
+                    }
                     let decoded = Self.decode(encoded, friendDay: friendDay, zone: zone, viewerStart: dayStart)
                     let incoming = decoded.last?.steps ?? 0
                     let held = previous.last?.steps ?? 0
                     samples = !decoded.isEmpty && incoming >= held ? decoded : previous
+                    if let meta = WeekSteps.AccountBlob.payload(from: encoded) {
+                        history = Self.storeShared(
+                            history,
+                            code: friend.code,
+                            week: meta.week,
+                            historyText: meta.history,
+                            zone: zone
+                        )
+                    }
                 } else {
                     samples = previous
                 }
@@ -532,11 +624,133 @@ final class FriendStore {
             }
             curves.append(FriendCurve(id: friend.code, name: name, colorIndex: friend.colorIndex, samples: samples))
         }
+        pastDays = history
         friends = curves
+        if reachedNetwork {
+            await pullFriendPhotoOverrides()
+        }
         if reachedNetwork || curves.contains(where: { !$0.samples.isEmpty }) {
             remember(curves, day: today, start: dayStart)
             publishWidgetFriends()
         }
+    }
+
+    func publishChartHistory(_ curves: [String: String]) async {
+        let useful = curves.filter { Self.peak($0.value) > 0 }
+        guard !useful.isEmpty else { return }
+        let calendar = Calendar.current
+        let today = calendar.startOfDay(for: Date())
+        let oldest = calendar.date(byAdding: .day, value: -6, to: today) ?? today
+        _ = await performCloud { record, _ in
+            var meta = WeekSteps.AccountBlob.payload(from: record["samples"] as? String)
+                ?? WeekSteps.AccountBlob.Payload()
+            var history = ChartHistory.decode(meta.history ?? "")
+            for (day, curve) in useful {
+                history[day] = curve
+            }
+            history = history.filter { key, _ in
+                guard let date = Self.startOfDay(key, zone: .current) else { return false }
+                return date >= oldest
+            }
+            meta.history = ChartHistory.encode(history)
+            var totals = WeekSteps.decode(meta.week)
+            for (day, curve) in history {
+                guard let date = Self.startOfDay(day, zone: .current) else { continue }
+                let steps = Self.peak(curve)
+                guard steps > 0 else { continue }
+                if let index = totals.firstIndex(where: { calendar.isDate($0.date, inSameDayAs: date) }) {
+                    totals[index].steps = max(totals[index].steps, steps)
+                } else {
+                    totals.append(DaySteps(date: date, steps: steps))
+                }
+            }
+            totals.sort { $0.date < $1.date }
+            meta.week = WeekSteps.encode(totals)
+            let steps = WeekSteps.AccountBlob.steps(from: record["samples"] as? String)
+            record["samples"] = WeekSteps.AccountBlob.compose(steps: steps, payload: meta) as NSString
+            return true
+        }
+    }
+
+    func adoptCharts(_ weeks: [FriendChartWeek]) {
+        var history = pastDays
+        let calendar = Calendar.current
+        for week in weeks {
+            var item = history[week.id] ?? FriendHistory()
+            for total in week.totals where total.steps > 0 {
+                if let index = item.totals.firstIndex(where: { calendar.isDate($0.date, inSameDayAs: total.date) }) {
+                    item.totals[index].steps = max(item.totals[index].steps, total.steps)
+                } else {
+                    item.totals.append(total)
+                }
+            }
+            for (key, samples) in week.curves where samples.contains(where: { $0.steps > 0 }) {
+                item.curves[key] = samples
+            }
+            item.totals.sort { $0.date < $1.date }
+            history[week.id] = item
+        }
+        pastDays = history
+    }
+
+    private static func storeCurve(
+        _ history: [String: FriendHistory],
+        code: String,
+        day: String,
+        samples: [FriendSample],
+        zone: TimeZone
+    ) -> [String: FriendHistory] {
+        var history = history
+        var item = history[code] ?? FriendHistory()
+        item.curves[day] = samples
+        let steps = samples.map(\.steps).max() ?? 0
+        if steps > 0, let date = startOfDay(day, zone: zone) {
+            let calendar = Calendar.current
+            if let index = item.totals.firstIndex(where: { calendar.isDate($0.date, inSameDayAs: date) }) {
+                item.totals[index].steps = max(item.totals[index].steps, steps)
+            } else {
+                item.totals.append(DaySteps(date: date, steps: steps))
+            }
+            item.totals.sort { $0.date < $1.date }
+        }
+        history[code] = item
+        return history
+    }
+
+    private static func storeShared(
+        _ history: [String: FriendHistory],
+        code: String,
+        week: String,
+        historyText: String?,
+        zone: TimeZone
+    ) -> [String: FriendHistory] {
+        var history = history
+        var item = history[code] ?? FriendHistory()
+        let calendar = Calendar.current
+        for day in WeekSteps.decode(week) where day.steps > 0 {
+            if let index = item.totals.firstIndex(where: { calendar.isDate($0.date, inSameDayAs: day.date) }) {
+                item.totals[index].steps = max(item.totals[index].steps, day.steps)
+            } else {
+                item.totals.append(day)
+            }
+        }
+        if let historyText {
+            for (key, encoded) in ChartHistory.decode(historyText) {
+                let samples = DayCharts.samples(encoded: encoded, day: key, zone: zone)
+                if samples.contains(where: { $0.steps > 0 }) {
+                    item.curves[key] = samples
+                }
+            }
+        }
+        item.totals.sort { $0.date < $1.date }
+        history[code] = item
+        return history
+    }
+
+    private static func peak(_ encoded: String) -> Int {
+        encoded.split(separator: ",").compactMap { part -> Int? in
+            Int(part.split(separator: ":").last ?? "")
+        }.max() ?? 0
     }
 
     private func rememberedSamples(for code: String, day: String, start: Date) -> [FriendSample] {
@@ -565,16 +779,79 @@ final class FriendStore {
         defaults.set(data, forKey: Self.curveKey)
     }
 
+    private func loadWeekTotals() {
+        guard let data = defaults.data(forKey: Self.weekTotalsKey),
+              let stored = try? JSONDecoder().decode([String: [String: Int]].self, from: data) else { return }
+        var history: [String: FriendHistory] = [:]
+        for (code, days) in stored {
+            var item = FriendHistory()
+            item.totals = days.compactMap { key, steps in
+                guard steps > 0, let date = Self.startOfDay(key, zone: .current) else { return nil }
+                return DaySteps(date: date, steps: steps)
+            }.sorted { $0.date < $1.date }
+            if !item.totals.isEmpty {
+                history[code] = item
+            }
+        }
+        if !history.isEmpty {
+            pastDays = history
+        }
+    }
+
+    private func saveWeekTotals() {
+        var stored: [String: [String: Int]] = [:]
+        let cutoff = Calendar.current.date(byAdding: .day, value: -40, to: Date()) ?? .distantPast
+        for (code, item) in pastDays {
+            var days: [String: Int] = [:]
+            for total in item.totals where total.steps > 0 && total.date >= cutoff {
+                days[Self.dayKey(total.date)] = total.steps
+            }
+            if !days.isEmpty {
+                stored[code] = days
+            }
+        }
+        guard let data = try? JSONEncoder().encode(stored) else { return }
+        defaults.set(data, forKey: Self.weekTotalsKey)
+    }
+
     private func publishWidgetFriends() {
         guard let shared = UserDefaults(suiteName: WidgetSnapshot.suite) else { return }
-        let start = Calendar.current.startOfDay(for: Date())
+        let calendar = Calendar.current
+        let start = calendar.startOfDay(for: Date())
+        let savedFriends = (try? JSONDecoder().decode(
+            [WidgetFriendSnapshot].self,
+            from: shared.data(forKey: Self.widgetFriendsKey) ?? Data()
+        )) ?? []
         let payload = friends.map { friend in
-            WidgetFriendSnapshot(
+            var weekKeys: [String] = []
+            var weekSteps: [Int] = []
+            let kept = savedFriends.first { $0.code == friend.id }
+            for offset in 0..<7 {
+                guard let date = calendar.date(byAdding: .day, value: -6 + offset, to: start) else { continue }
+                let key = Self.dayKey(date)
+                var total = pastDays[friend.id]?.totals.first {
+                    calendar.isDate($0.date, inSameDayAs: date)
+                }?.steps ?? 0
+                if let keys = kept?.weekKeys, let values = kept?.weekSteps,
+                   let index = keys.firstIndex(of: key), values.indices.contains(index) {
+                    total = max(total, values[index])
+                }
+                if offset == 6 {
+                    total = max(total, friend.steps)
+                }
+                weekKeys.append(key)
+                weekSteps.append(total)
+            }
+            return WidgetFriendSnapshot(
                 code: friend.id,
                 name: friend.name,
                 colorIndex: friend.colorIndex,
                 offsets: friend.samples.map { $0.date.timeIntervalSince(start) },
-                steps: friend.samples.map(\.steps)
+                steps: friend.samples.map(\.steps),
+                photo: memberPhotos[friend.id].flatMap { AccountPhoto.cloudJPEG(from: $0) },
+                weekKeys: weekKeys,
+                weekSteps: weekSteps,
+                savedDay: Self.dayKey(start)
             )
         }
         guard let data = try? JSONEncoder().encode(payload) else { return }
@@ -584,6 +861,9 @@ final class FriendStore {
             : shared.bool(forKey: Self.showOnWidgetKey)
         shared.set(showOnWidget, forKey: Self.showOnWidgetKey)
         shared.set(data, forKey: Self.widgetFriendsKey)
+        if let folderData = try? JSONEncoder().encode(folders) {
+            shared.set(folderData, forKey: Self.widgetFoldersKey)
+        }
         shared.synchronize()
         if previous != data || previousShown != showOnWidget {
             WidgetCenter.shared.reloadAllTimelines()
@@ -792,6 +1072,7 @@ final class FriendStore {
     }
 
     private func otherParty(in record: CKRecord, than person: String) -> (code: String, name: String)? {
+        if (record["owner"] as? String) == Self.nudgeOwner { return nil }
         let owner = (record["owner"] as? String) ?? ""
         let friend = (record["friend"] as? String) ?? ""
         if owner == person, let code = FriendCode.normalize(friend) {
@@ -874,14 +1155,181 @@ final class FriendStore {
         info.shouldSendContentAvailable = true
         subscription.notificationInfo = info
         _ = try? await container.publicCloudDatabase.save(subscription)
+        // Saving an existing id does not change it, so replace the silent friendship watch.
+        // It must ignore nudges. A silent push for the same row crowds out the lock-screen banner.
+        let database = container.publicCloudDatabase
+        _ = try? await database.deleteSubscription(withID: "steps.friendships")
         let links = CKQuerySubscription(
             recordType: "Friendship",
-            predicate: NSPredicate(value: true),
+            predicate: NSPredicate(format: "NOT (owner == %@)", Self.nudgeOwner),
             subscriptionID: "steps.friendships",
             options: [.firesOnRecordCreation, .firesOnRecordUpdate, .firesOnRecordDeletion]
         )
         links.notificationInfo = info
-        _ = try? await container.publicCloudDatabase.save(links)
+        _ = try? await database.save(links)
+        await ensureNudgeSubscription()
+    }
+
+    /// Replaces any silent nudge subscription with a banner Apple can show while Steps is closed.
+    private func ensureNudgeSubscription() async {
+        guard let mine = FriendCode.normalize(code) else { return }
+        guard nudgeSubscriptionFor != mine else { return }
+        let database = container.publicCloudDatabase
+        _ = try? await database.deleteSubscription(withID: "steps.nudges")
+        let nudge = CKQuerySubscription(
+            recordType: "Friendship",
+            predicate: NSPredicate(format: "owner == %@ AND friend == %@", Self.nudgeOwner, mine),
+            subscriptionID: "steps.nudges",
+            options: .firesOnRecordCreation
+        )
+        let info = CKSubscription.NotificationInfo()
+        info.title = "Finish your steps"
+        info.alertLocalizationKey = "NUDGE_ALERT"
+        info.alertLocalizationArgs = ["ownerName"]
+        info.soundName = "default"
+        info.shouldSendContentAvailable = false
+        nudge.notificationInfo = info
+        do {
+            _ = try await database.save(nudge)
+            nudgeSubscriptionFor = mine
+        } catch {
+            nudgeSubscriptionFor = nil
+        }
+    }
+
+    /// Marks a nudge seen once a banner is actually on screen. A silent wake must not consume it.
+    func noteRemoteNudge(_ userInfo: [AnyHashable: Any], displayed: Bool) {
+        guard let dictionary = userInfo as? [String: NSObject],
+              let note = CKQueryNotification(fromRemoteNotificationDictionary: dictionary),
+              note.subscriptionID == "steps.nudges",
+              let name = note.recordID?.recordName else { return }
+        let showedAlert = displayed || !(note.alertBody ?? "").isEmpty
+        guard showedAlert else { return }
+        var seen = Set(defaults.stringArray(forKey: Self.seenNudgesKey) ?? [])
+        seen.insert(name)
+        defaults.set(Array(seen.suffix(40)), forKey: Self.seenNudgesKey)
+    }
+
+    /// Lock Screen, banners, or a scheduled summary can hold a nudge until the app opens.
+    func refreshNudgeDelivery() async {
+        let settings = await UNUserNotificationCenter.current().notificationSettings()
+        switch settings.authorizationStatus {
+        case .denied:
+            nudgeDeliveryNote = "Nudges are off for Steps."
+        case .notDetermined:
+            nudgeDeliveryNote = nil
+        default:
+            if settings.lockScreenSetting == .disabled {
+                nudgeDeliveryNote = "Lock Screen alerts are off, so a nudge waits until you open Steps."
+            } else if settings.alertSetting == .disabled || settings.alertStyle == .none {
+                nudgeDeliveryNote = "Banners are off for Steps."
+            } else if settings.scheduledDeliverySetting == .enabled {
+                nudgeDeliveryNote = "Nudges are held for a scheduled summary."
+            } else if settings.authorizationStatus == .provisional {
+                nudgeDeliveryNote = "Nudges are quiet. Allow banners for Steps."
+            } else {
+                nudgeDeliveryNote = nil
+            }
+        }
+    }
+
+    /// Posts a banner for a nudge aimed at this phone. Older rows are marked seen so a relaunch does not replay them.
+    private func deliverRecentNudges() async {
+        guard let mine = FriendCode.normalize(code) else { return }
+        let status = (try? await container.accountStatus()) ?? .couldNotDetermine
+        guard status == .available else { return }
+        let matches: [(CKRecord.ID, Result<CKRecord, Error>)]
+        do {
+            matches = try await container.publicCloudDatabase.records(
+                matching: CKQuery(
+                    recordType: "Friendship",
+                    predicate: NSPredicate(format: "owner == %@ AND friend == %@", Self.nudgeOwner, mine)
+                ),
+                resultsLimit: 20
+            ).matchResults
+        } catch {
+            return
+        }
+        var seen = Set(defaults.stringArray(forKey: Self.seenNudgesKey) ?? [])
+        let recent = Date().addingTimeInterval(-30 * 60)
+        for (_, result) in matches {
+            guard case .success(let record) = result else { continue }
+            let id = record.recordID.recordName
+            guard !seen.contains(id) else { continue }
+            let created = record.creationDate ?? Date()
+            if created >= recent {
+                guard await postNudge(record) else { continue }
+            }
+            seen.insert(id)
+            defaults.set(Array(seen.suffix(40)), forKey: Self.seenNudgesKey)
+        }
+    }
+
+    @discardableResult
+    private func postNudge(_ record: CKRecord) async -> Bool {
+        let center = UNUserNotificationCenter.current()
+        var settings = await center.notificationSettings()
+        if settings.authorizationStatus == .notDetermined {
+            _ = try? await center.requestAuthorization(options: [.alert, .sound])
+            settings = await center.notificationSettings()
+        }
+        switch settings.authorizationStatus {
+        case .authorized, .provisional, .ephemeral:
+            break
+        case .denied:
+            return true
+        default:
+            return false
+        }
+        let sender = (record["ownerName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let content = UNMutableNotificationContent()
+        content.title = "Finish your steps"
+        content.body = "\(sender.isEmpty ? "A friend" : sender) nudged you to finish your steps."
+        content.sound = .default
+        let request = UNNotificationRequest(identifier: "nudge-\(record.recordID.recordName)", content: content, trigger: nil)
+        do {
+            try await center.add(request)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    /// Asks iCloud to alert `friendCode` to finish their steps. Their phone must have opened Steps once so it can subscribe.
+    func nudge(code friendCode: String) async -> Bool {
+        await ensureIdentity()
+        guard let friendCode = FriendCode.normalize(friendCode),
+              FriendCode.normalize(code) != nil,
+              friendCode != code else { return false }
+        let status = (try? await container.accountStatus()) ?? .couldNotDetermine
+        guard status == .available else { return false }
+        let database = container.publicCloudDatabase
+        let predicate = NSPredicate(format: "owner == %@ AND friend == %@", Self.nudgeOwner, friendCode)
+        if let matches = try? await database.records(
+            matching: CKQuery(recordType: "Friendship", predicate: predicate),
+            resultsLimit: 20
+        ).matchResults {
+            for (id, result) in matches {
+                guard case .success = result else { continue }
+                _ = try? await database.deleteRecord(withID: id)
+            }
+        }
+        let sender = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let record = CKRecord(
+            recordType: "Friendship",
+            recordID: CKRecord.ID(recordName: "nudge#\(friendCode)#\(Int(Date().timeIntervalSince1970))")
+        )
+        record["owner"] = Self.nudgeOwner as NSString
+        record["friend"] = friendCode as NSString
+        record["ownerName"] = (sender.isEmpty ? code : sender) as NSString
+        record["friendName"] = friendCode as NSString
+        record["name"] = (sender.isEmpty ? code : sender) as NSString
+        do {
+            _ = try await database.save(record)
+            return true
+        } catch {
+            return false
+        }
     }
 
     private func persistSaved() {
@@ -889,6 +1337,95 @@ final class FriendStore {
             defaults.set(data, forKey: Self.savedKey)
         }
         pushIdentityToICloud()
+    }
+
+    private func loadFolders() {
+        if let data = defaults.data(forKey: Self.foldersKey),
+           let decoded = try? JSONDecoder().decode([FriendFolder].self, from: data),
+           !decoded.isEmpty {
+            folders = decoded
+        } else {
+            folders = [
+                FriendFolder(id: "family", name: "Me", kind: .family, codes: []),
+                FriendFolder(id: "friends", name: "Friends", kind: .friends, codes: saved.map(\.code)),
+            ]
+            persistFolders()
+        }
+        if !folders.contains(where: { $0.kind == .family }) {
+            folders.insert(FriendFolder(id: "family", name: "Me", kind: .family, codes: []), at: 0)
+        }
+        var renamedMe = false
+        for index in folders.indices where folders[index].kind == .family && folders[index].name == "Family" {
+            folders[index].name = "Me"
+            renamedMe = true
+        }
+        if renamedMe { persistFolders() }
+        let stored = defaults.string(forKey: Self.selectedFolderKey)
+        if let stored, folders.contains(where: { $0.id == stored }) {
+            selectedFolderID = stored
+        } else {
+            selectedFolderID = folders.first(where: { $0.kind == .friends })?.id
+                ?? folders.first(where: { $0.kind == .family })?.id
+                ?? folders.first?.id
+        }
+        publishWidgetFriends()
+    }
+
+    private func persistFolders() {
+        if let data = try? JSONEncoder().encode(folders) {
+            defaults.set(data, forKey: Self.foldersKey)
+        }
+        publishWidgetFriends()
+    }
+
+    func addFolder() -> FriendFolder {
+        let folder = FriendFolder(
+            id: UUID().uuidString,
+            name: "Group",
+            kind: .custom,
+            codes: []
+        )
+        folders.append(folder)
+        selectedFolderID = folder.id
+        persistFolders()
+        return folder
+    }
+
+    func renameFolder(id: String, name: String) {
+        guard let index = folders.firstIndex(where: { $0.id == id }) else { return }
+        let trimmed = String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(24))
+        guard !trimmed.isEmpty else { return }
+        folders[index].name = trimmed
+        persistFolders()
+    }
+
+    func setFolderMember(id: String, code: String, included: Bool) {
+        guard let index = folders.firstIndex(where: { $0.id == id }),
+              let member = FriendCode.normalize(code) else { return }
+        if included {
+            if !folders[index].codes.contains(member) {
+                folders[index].codes.append(member)
+            }
+        } else {
+            folders[index].codes.removeAll { $0 == member }
+        }
+        persistFolders()
+    }
+
+    func deleteFolder(id: String) {
+        guard let folder = folders.first(where: { $0.id == id }), folder.kind != .family else { return }
+        folders.removeAll { $0.id == id }
+        if selectedFolderID == id {
+            selectedFolderID = folders.first(where: { $0.kind == .family })?.id ?? folders.first?.id
+        }
+        persistFolders()
+    }
+
+    func visibleFriends(from curves: [FriendCurve]) -> [FriendCurve] {
+        guard let id = selectedFolderID,
+              let folder = folders.first(where: { $0.id == id }) else { return curves }
+        let allowed = Set(folder.codes)
+        return curves.filter { allowed.contains($0.id) }
     }
 
     private static func storedSteps(_ record: CKRecord) -> Int? {
@@ -920,7 +1457,7 @@ final class FriendStore {
             meta.email = email
             meta.userID = userID
             meta.goal = goal
-            if let week {
+            if let week, days.contains(where: { $0.steps > 0 }) {
                 meta.week = week
             }
             if let cloudPhoto {
@@ -961,6 +1498,7 @@ final class FriendStore {
             return MemberDirectory(members: [], failed: true)
         }
         photoMisses.removeAll()
+        let sharedPhotos = await canonicalFriendPhotos()
         let members = records.compactMap { record -> MemberProfile? in
             let meta = WeekSteps.AccountBlob.payload(from: record["samples"] as? String)
             let recordName = record.recordID.recordName
@@ -985,7 +1523,7 @@ final class FriendStore {
                     week: week
                 )
             )
-            if let profile, let data = meta?.photo, let image = UIImage(data: data) {
+            if let profile, let image = friendFace(code: profile.recordName, shared: sharedPhotos, ownPhoto: meta?.photo) {
                 memberPhotos[profile.recordName] = image
             } else if let profile {
                 photoMisses.insert(profile.recordName)
@@ -997,7 +1535,178 @@ final class FriendStore {
         return MemberDirectory(members: members, failed: false)
     }
 
+    /// Only these Apple ID addresses can set a friend's photo. The private-relay address is the one Sign in with Apple stored when the real address was hidden.
+    static let friendPhotoEditorEmails: Set<String> = [
+        "bryandebourbon@gmail.com",
+        "pkg8smpvyk@privaterelay.appleid.com",
+    ]
+
+    static func canEditFriendPhotos(email: String) -> Bool {
+        friendPhotoEditorEmails.contains(email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+    }
+
+    /// Saves a photo for a friend. Every phone reads it from the shared portraits row.
+    /// Their own row is updated directly when iCloud allows it, and again when their phone opens Steps.
+    func setFriendPhoto(code raw: String, image: UIImage, editorEmail: String) async {
+        guard Self.canEditFriendPhotos(email: editorEmail) else {
+            message = "This account can't change their photo."
+            return
+        }
+        guard let friendCode = FriendCode.normalize(raw),
+              saved.contains(where: { $0.code == friendCode }) else {
+            message = "That person isn't in your friends."
+            return
+        }
+        guard let jpeg = AccountPhoto.cloudJPEG(from: image) else {
+            message = "Couldn't read that photo."
+            return
+        }
+        storeFriendPhotoOverride(code: friendCode, jpeg: jpeg)
+        memberPhotos[friendCode] = UIImage(data: jpeg) ?? image
+        photoMisses.remove(friendCode)
+        directoryCachedAt = .distantPast
+        publishWidgetFriends()
+        WidgetCenter.shared.reloadAllTimelines()
+
+        let status = (try? await container.accountStatus()) ?? .couldNotDetermine
+        guard status == .available else {
+            message = "Saved on this phone. Sign in to iCloud to send it to your other phone."
+            return
+        }
+        let storedOnAccount = await publishFriendPhotoOverride(code: friendCode, jpeg: jpeg)
+        let onTheirRecord = await writeFriendPhoto(code: friendCode, jpeg: jpeg)
+        let shared = await publishCanonicalPortraits([friendCode: jpeg])
+        storeFriendPhotoOverride(code: friendCode, jpeg: jpeg)
+        memberPhotos[friendCode] = UIImage(data: jpeg) ?? image
+        publishWidgetFriends()
+        WidgetCenter.shared.reloadAllTimelines()
+        if shared || onTheirRecord {
+            message = nil
+        } else if storedOnAccount {
+            message = "Saved on your phones. iCloud didn't share it with everyone yet."
+        } else {
+            message = "Saved on this phone. iCloud didn't take the update yet."
+        }
+    }
+
+    /// Uploads photos already chosen on this account so every phone can read them.
+    func publishStoredFriendPhotos(editorEmail: String) async {
+        guard Self.canEditFriendPhotos(email: editorEmail) else { return }
+        let map = friendPhotoMap()
+        guard !map.isEmpty else { return }
+        guard await publishCanonicalPortraits(map) else { return }
+        for (code, jpeg) in map {
+            _ = await writeFriendPhoto(code: code, jpeg: jpeg)
+        }
+    }
+
+    /// The photo this account assigned to a friend, which every phone should show.
+    func assignedPhoto(for code: String) async -> UIImage? {
+        guard let friendCode = FriendCode.normalize(code) else { return nil }
+        guard let data = await canonicalFriendPhotos()[friendCode] else { return nil }
+        return UIImage(data: data)
+    }
+
+    private func friendPhotoMap() -> [String: Data] {
+        guard let data = defaults.data(forKey: Self.friendPhotosKey),
+              let decoded = try? JSONDecoder().decode([String: Data].self, from: data) else { return [:] }
+        return decoded
+    }
+
+    private func friendPhotoOverride(_ code: String) -> UIImage? {
+        guard let data = friendPhotoMap()[code] else { return nil }
+        return UIImage(data: data)
+    }
+
+    private func storeFriendPhotoOverride(code: String, jpeg: Data) {
+        var map = friendPhotoMap()
+        map[code] = jpeg
+        guard let data = try? JSONEncoder().encode(map) else { return }
+        defaults.set(data, forKey: Self.friendPhotosKey)
+    }
+
+    private func applyStoredFriendPhotos() {
+        for (code, data) in friendPhotoMap() {
+            if let image = UIImage(data: data) {
+                memberPhotos[code] = image
+            }
+        }
+    }
+
+    /// Copies friend photos saved on this iCloud account's Walker row onto this phone.
+    private func pullFriendPhotoOverrides() async {
+        guard FriendCode.normalize(code) != nil else { return }
+        guard let record = try? await container.publicCloudDatabase.record(for: CKRecord.ID(recordName: code)),
+              let photos = WeekSteps.AccountBlob.payload(from: record["samples"] as? String)?.friendPhotos else { return }
+        var map = friendPhotoMap()
+        var changed = false
+        for (friendCode, data) in photos where FriendCode.normalize(friendCode) != nil {
+            if map[friendCode] != data {
+                map[friendCode] = data
+                changed = true
+            }
+            if let image = UIImage(data: data) {
+                memberPhotos[friendCode] = image
+            }
+        }
+        if changed, let data = try? JSONEncoder().encode(map) {
+            defaults.set(data, forKey: Self.friendPhotosKey)
+        }
+    }
+
+    private func publishFriendPhotoOverride(code: String, jpeg: Data) async -> Bool {
+        await performCloud { record, created in
+            var meta = WeekSteps.AccountBlob.payload(from: record["samples"] as? String)
+                ?? WeekSteps.AccountBlob.Payload()
+            var photos = meta.friendPhotos ?? [:]
+            photos[code] = jpeg
+            meta.friendPhotos = photos
+            let steps = WeekSteps.AccountBlob.steps(from: record["samples"] as? String)
+            record["samples"] = WeekSteps.AccountBlob.compose(steps: steps, payload: meta) as NSString
+            if created {
+                record["zone"] = TimeZone.current.identifier as NSString
+                record["day"] = Self.dayKey(Calendar.current.startOfDay(for: Date())) as NSString
+                record["steps"] = NSNumber(value: 0)
+            }
+            return true
+        }
+    }
+
+    /// Puts the photo on the friend's own record so their phone can pick it up. Their steps stay put.
+    private func writeFriendPhoto(code: String, jpeg: Data) async -> Bool {
+        let database = container.publicCloudDatabase
+        let recordID = CKRecord.ID(recordName: code)
+        for _ in 0..<3 {
+            let record: CKRecord
+            do {
+                record = try await database.record(for: recordID)
+            } catch {
+                return false
+            }
+            var meta = WeekSteps.AccountBlob.payload(from: record["samples"] as? String)
+                ?? WeekSteps.AccountBlob.Payload()
+            meta.photo = jpeg
+            let steps = WeekSteps.AccountBlob.steps(from: record["samples"] as? String)
+            record["samples"] = WeekSteps.AccountBlob.compose(steps: steps, payload: meta) as NSString
+            do {
+                _ = try await database.save(record)
+                return true
+            } catch let error as CKError where error.code == .serverRecordChanged {
+                continue
+            } catch {
+                return false
+            }
+        }
+        return false
+    }
+
     func loadMemberPhoto(recordName: String) async {
+        let shared = await canonicalFriendPhotos()
+        if let image = friendFace(code: recordName, shared: shared, ownPhoto: nil) {
+            memberPhotos[recordName] = image
+            photoMisses.remove(recordName)
+            return
+        }
         guard memberPhotos[recordName] == nil, !photoMisses.contains(recordName) else { return }
         guard let record = try? await container.publicCloudDatabase.record(for: CKRecord.ID(recordName: recordName)),
               let data = WeekSteps.AccountBlob.payload(from: record["samples"] as? String)?.photo,
@@ -1006,6 +1715,82 @@ final class FriendStore {
             return
         }
         memberPhotos[recordName] = image
+        publishWidgetFriends()
+    }
+
+    /// A photo saved on this phone wins here. Every other phone uses the shared photo, then that person's own row.
+    private func friendFace(code: String, shared: [String: Data], ownPhoto: Data?) -> UIImage? {
+        if let image = friendPhotoOverride(code) {
+            return image
+        }
+        if let data = shared[code], let image = UIImage(data: data) {
+            return image
+        }
+        if let ownPhoto, let image = UIImage(data: ownPhoto) {
+            return image
+        }
+        return nil
+    }
+
+    private func canonicalFriendPhotos() async -> [String: Data] {
+        if Date().timeIntervalSince(canonicalFetchedAt) < 20 {
+            return canonicalPhotos
+        }
+        do {
+            let record = try await container.publicCloudDatabase.record(
+                for: CKRecord.ID(recordName: Self.portraitRecordName)
+            )
+            canonicalPhotos = WeekSteps.AccountBlob.payload(from: record["samples"] as? String)?.friendPhotos ?? [:]
+            canonicalFetchedAt = Date()
+        } catch let error as CKError where error.code == .unknownItem {
+            canonicalFetchedAt = Date()
+        } catch {
+            return canonicalPhotos
+        }
+        return canonicalPhotos
+    }
+
+    /// Writes the photos onto a public row this iCloud account owns, so every phone can read them.
+    private func publishCanonicalPortraits(_ photos: [String: Data]) async -> Bool {
+        let usable = photos.filter { FriendCode.normalize($0.key) != nil }
+        guard !usable.isEmpty else { return false }
+        let database = container.publicCloudDatabase
+        let recordID = CKRecord.ID(recordName: Self.portraitRecordName)
+        for _ in 0..<3 {
+            let record: CKRecord
+            do {
+                record = try await database.record(for: recordID)
+            } catch let error as CKError where error.code == .unknownItem {
+                record = CKRecord(recordType: "Walker", recordID: recordID)
+                record["name"] = "" as NSString
+                record["steps"] = NSNumber(value: 0)
+                record["day"] = Self.dayKey(Calendar.current.startOfDay(for: Date())) as NSString
+                record["zone"] = TimeZone.current.identifier as NSString
+            } catch {
+                return false
+            }
+            var meta = WeekSteps.AccountBlob.payload(from: record["samples"] as? String)
+                ?? WeekSteps.AccountBlob.Payload()
+            var merged = meta.friendPhotos ?? [:]
+            for (code, jpeg) in usable {
+                merged[code] = jpeg
+            }
+            meta.friendPhotos = merged
+            meta.photo = nil
+            record["code"] = "PORTRAITS" as NSString
+            record["samples"] = WeekSteps.AccountBlob.compose(steps: "", payload: meta) as NSString
+            do {
+                _ = try await database.save(record)
+                canonicalPhotos.merge(usable) { _, new in new }
+                canonicalFetchedAt = Date()
+                return true
+            } catch let error as CKError where error.code == .serverRecordChanged {
+                continue
+            } catch {
+                return false
+            }
+        }
+        return false
     }
 
     private func deleteAccount(code: String) async {

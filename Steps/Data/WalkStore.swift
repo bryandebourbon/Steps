@@ -71,9 +71,9 @@ final class WalkStore {
         await refreshTodayFromSensors(showLoadingIfEmpty: !restored)
     }
 
-    func becameActive() {
+    func becameActive() async {
         rollToTodayIfNeeded()
-        Task { await refreshTodayFromSensors(showLoadingIfEmpty: false) }
+        await refreshTodayFromSensors(showLoadingIfEmpty: false)
     }
 
     func showSampleDay() {
@@ -261,6 +261,7 @@ final class WalkStore {
         )
         guard let data = try? JSONEncoder().encode(snapshot) else { return }
         defaults.set(data, forKey: WidgetSnapshot.key)
+        WeekSteps.rememberToday(steps)
         if !weeklyAverage.isEmpty {
             let average = WidgetAveragePayload(
                 dayStart: start,

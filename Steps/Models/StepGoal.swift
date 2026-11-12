@@ -47,6 +47,11 @@ enum StepGoal {
     }
 }
 
+enum ChartBars {
+    /// Off keeps the week bars in the user’s own color. On mixes in friend colors.
+    static let coloredKey = "steps.chart.coloredBars"
+}
+
 enum StepSource {
     static let key = "steps.countAllDevices"
 

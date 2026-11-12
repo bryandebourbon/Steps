@@ -21,8 +21,15 @@ struct FriendsSheet: View {
     @State private var goal = StepGoal.load()
     @State private var editingGoal = false
     @State private var photoItem: PhotosPickerItem?
+    @State private var crop: CropJob?
+    @State private var savingFriend: String?
     @State private var signInError: String?
     @AppStorage("steps.addByProximity") private var addByProximity = false
+    @AppStorage(WalkReminder.enabledKey) private var walkReminder = true
+    @AppStorage(ChartBars.coloredKey, store: UserDefaults(suiteName: StepGoal.suite))
+    private var coloredWeekBars = false
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var notificationsDenied = false
 
     var body: some View {
         ZStack {
@@ -31,6 +38,8 @@ struct FriendsSheet: View {
                 VStack(spacing: 22) {
                     profileSection
                     goalButton
+                    reminderRow
+                    coloredBarsRow
                     showCodeButton
                     addButtons
                     if entering {
@@ -84,6 +93,24 @@ struct FriendsSheet: View {
                 guard let code else { return }
                 Task { await add(code) }
             }
+        }
+        .fullScreenCover(item: $crop) { job in
+            PhotoCropSheet(image: job.image, title: job.title, onCancel: {
+                crop = nil
+            }, onSave: { image in
+                let code = job.friendCode
+                let email = job.email
+                crop = nil
+                if let code {
+                    Task {
+                        savingFriend = code
+                        await friends.setFriendPhoto(code: code, image: image, editorEmail: email)
+                        savingFriend = nil
+                    }
+                } else {
+                    account.setPhoto(image)
+                }
+            })
         }
     }
 
@@ -169,6 +196,70 @@ struct FriendsSheet: View {
         .accessibilityLabel("Edit walking goal, \(StepGoal.label(goal))")
     }
 
+    private var reminderRow: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Toggle(isOn: $walkReminder) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Morning reminder")
+                        .font(.system(size: 16, weight: .semibold))
+                    Text(reminderDetail)
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(Color.white.opacity(0.55))
+                }
+            }
+            .tint(.white)
+            if walkReminder && notificationsDenied {
+                Button("Open Settings") {
+                    guard let url = URL(string: UIApplication.openSettingsURLString) else { return }
+                    UIApplication.shared.open(url)
+                }
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(.white)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .onChange(of: walkReminder) { _, enabled in
+            Task {
+                await WalkReminder.setEnabled(enabled)
+                notificationsDenied = await WalkReminder.isSystemDenied()
+            }
+        }
+        .task { notificationsDenied = await WalkReminder.isSystemDenied() }
+        .onChange(of: scenePhase) { _, phase in
+            guard phase == .active else { return }
+            Task { notificationsDenied = await WalkReminder.isSystemDenied() }
+        }
+    }
+
+    private var coloredBarsRow: some View {
+        Toggle(isOn: $coloredWeekBars) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Colored week bars")
+                    .font(.system(size: 16, weight: .semibold))
+                Text("Show each person’s color in the bars")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(Color.white.opacity(0.55))
+            }
+        }
+        .tint(.white)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .onChange(of: coloredWeekBars) { _, _ in
+            UserDefaults(suiteName: StepGoal.suite)?.synchronize()
+            WidgetCenter.shared.reloadAllTimelines()
+        }
+    }
+
+    private var reminderDetail: String {
+        if walkReminder && notificationsDenied {
+            return "Notifications are off for Steps."
+        }
+        return "Go for a walk at \(WalkReminder.timeLabel)"
+    }
+
     private func shareGoal() async {
         guard account.isSignedIn, let userID = account.userID else { return }
         let days = store.usingSample
@@ -242,7 +333,8 @@ struct FriendsSheet: View {
         defer { photoItem = nil }
         guard let data = try? await item.loadTransferable(type: Data.self),
               let image = UIImage(data: data) else { return }
-        account.setPhoto(image)
+        try? await Task.sleep(nanoseconds: 450_000_000)
+        crop = CropJob(image: image, title: "Your photo")
     }
 
     private var proximityToggle: some View {
@@ -355,6 +447,11 @@ struct FriendsSheet: View {
                     if addByProximity {
                         tapHint
                     }
+                    if canEditFriendPhotos, !friends.friends.isEmpty {
+                        Text("Tap a face to move, crop, and adjust their photo. Everyone in Steps sees it.")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(Color.white.opacity(0.45))
+                    }
                     if friends.friends.isEmpty {
                 Text("Add up to five people. Their day shows behind yours.")
                     .font(.system(size: 14, weight: .medium))
@@ -363,6 +460,11 @@ struct FriendsSheet: View {
             } else {
                 ForEach(Array(friends.friends.enumerated()), id: \.element.id) { index, friend in
                     HStack(spacing: 10) {
+                        if canEditFriendPhotos {
+                            FriendFacePicker(code: friend.id, name: friend.name, saving: savingFriend == friend.id) { image in
+                                crop = CropJob(image: image, title: friend.name, friendCode: friend.id, email: account.email)
+                            }
+                        }
                             Circle()
                                 .fill(Palette.friendColor(index))
                                 .frame(width: 10, height: 10)
@@ -385,10 +487,18 @@ struct FriendsSheet: View {
                         .accessibilityLabel("Delete \(friend.name)")
                     }
                     .padding(.vertical, 6)
+                    .task(id: friend.id) {
+                        guard canEditFriendPhotos else { return }
+                        await friends.loadMemberPhoto(recordName: friend.id)
+                    }
                 }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var canEditFriendPhotos: Bool {
+        FriendStore.canEditFriendPhotos(email: account.email)
     }
 
     private var codeText: Binding<String> {
@@ -594,6 +704,38 @@ private struct ContrastSwitch: UIViewRepresentable {
             parent.isOn = sender.isOn
             sender.thumbTintColor = sender.isOn ? .black : .white
         }
+    }
+}
+
+private struct FriendFacePicker: View {
+    @Environment(FriendStore.self) private var friends
+    var code: String
+    var name: String
+    var saving: Bool
+    var onPicked: (UIImage) -> Void
+    @State private var item: PhotosPickerItem?
+
+    var body: some View {
+        let photo = friends.memberPhotos[code]
+        PhotosPicker(selection: $item, matching: .images) {
+            FaceAvatar(image: photo, name: name, size: 36)
+        }
+        .buttonStyle(.plain)
+        .disabled(saving)
+        .opacity(saving ? 0.45 : 1)
+        .accessibilityLabel("Photo for \(name)")
+        .onChange(of: item) { _, picked in
+            guard let picked else { return }
+            Task { await apply(picked) }
+        }
+    }
+
+    private func apply(_ picked: PhotosPickerItem) async {
+        defer { item = nil }
+        guard let data = try? await picked.loadTransferable(type: Data.self),
+              let image = UIImage(data: data) else { return }
+        try? await Task.sleep(nanoseconds: 450_000_000)
+        onPicked(image)
     }
 }
 

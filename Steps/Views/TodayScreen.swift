@@ -25,7 +25,10 @@ struct TodayScreen: View {
     @State private var pastDay: WalkDay?
     @State private var pastFriends: [FriendCurve] = []
     @State private var pastScrub: Date?
-    @State private var friendWeeks: [FriendChartWeek] = []
+    @State private var weekChartFrame: CGRect = .zero
+    @State private var folderSheetID: String?
+    @AppStorage(ChartBars.coloredKey, store: UserDefaults(suiteName: StepGoal.suite))
+    private var coloredWeekBars = false
 
 
     var body: some View {
@@ -46,10 +49,12 @@ struct TodayScreen: View {
             }
         }
         .clipped()
+        .onPreferenceChange(WeekChartFrameKey.self) { weekChartFrame = $0 }
         .background {
             SearchPager(
-                enabled: !showFriends && !searchProfile,
+                enabled: searchOpen && !showFriends && !searchProfile,
                 searchOpen: searchOpen,
+                ignoredFrame: weekChartFrame,
                 onHold: {
                     withAnimation(.spring(response: 0.35, dampingFraction: 0.9)) {
                         searchX = searchOpen ? -pageWidth : 0
@@ -136,6 +141,22 @@ struct TodayScreen: View {
             }
         }
         .coordinateSpace(name: "stepsScreen")
+        .overlay(alignment: .bottom) {
+            if case .ready = store.loadState, store.day != nil {
+                FriendFoldersRow(
+                    onEdit: {
+                        folderSheetID = friends.selectedFolderID
+                    },
+                    onAdd: {
+                        let folder = friends.addFolder()
+                        folderSheetID = folder.id
+                    }
+                )
+                .frame(maxWidth: .infinity)
+                .background(Color.black)
+                .zIndex(1000)
+            }
+        }
         .onPreferenceChange(TenKOriginKey.self) {
             tenKOrigin = $0
             celebrateTenKIfNeeded()
@@ -145,13 +166,20 @@ struct TodayScreen: View {
             await friends.ensureIdentity()
             if revoked {
                 await friends.unpublishAccount()
-            } else if account.isSignedIn, account.photo == nil {
-                await friends.loadMemberPhoto(recordName: "account-\(friends.code)")
-                if let image = friends.memberPhotos["account-\(friends.code)"] {
+            } else if FriendCode.normalize(friends.code) != nil, !account.didPickPhoto {
+                if let image = await friends.assignedPhoto(for: friends.code) {
                     account.adoptCloudPhoto(image)
+                } else if account.photo == nil {
+                    await friends.loadMemberPhoto(recordName: friends.code)
+                    if let image = friends.memberPhotos[friends.code] {
+                        account.adoptCloudPhoto(image)
+                    }
                 }
             }
             await friends.fetchThenUpdateWidget()
+            if account.isSignedIn {
+                await friends.publishStoredFriendPhotos(editorEmail: account.email)
+            }
             friends.start(day: store.day)
             celebrateTenKIfNeeded()
             await store.load()
@@ -161,16 +189,29 @@ struct TodayScreen: View {
                 await syncOfficialProfile(includePhoto: true, force: true)
             }
             if !store.usingSample {
-                await DayCharts.publishRecent(code: friends.code, countAll: StepSource.countsAll())
+                let curves = await DayCharts.publishRecent(code: friends.code, countAll: StepSource.countsAll())
+                await friends.publishChartHistory(curves)
                 await reloadFriendCharts()
             }
+            await WalkReminder.refresh(ask: true)
         }
         .onChange(of: friends.friends) { _, _ in
             Task { await reloadFriendCharts() }
         }
+        .onChange(of: friends.pastDays) { _, _ in
+            guard !viewingToday else { return }
+            pastFriends = coloredLikeTheList(friends.visibleFriends(from: storedFriends(on: selectedDate)))
+        }
+        .onChange(of: friends.selectedFolderID) { _, _ in
+            guard !viewingToday else { return }
+            pastFriends = coloredLikeTheList(friends.visibleFriends(from: storedFriends(on: selectedDate)))
+        }
         .onChange(of: account.profileToken) { _, _ in
             guard account.isSignedIn else { return }
-            Task { await syncOfficialProfile(includePhoto: true, force: true) }
+            Task {
+                await friends.publishStoredFriendPhotos(editorEmail: account.email)
+                await syncOfficialProfile(includePhoto: true, force: true)
+            }
         }
         .onChange(of: account.name) { _, name in
             guard account.isSignedIn, !account.signingOut else { return }
@@ -199,10 +240,13 @@ struct TodayScreen: View {
             switch phase {
             case .active:
                 Task {
+                    await store.becameActive()
+                    await catchNewDay()
                     await friends.ensureIdentity()
+                    await friends.refreshNudgeDelivery()
                     await friends.fetchThenUpdateWidget()
+                    await WalkReminder.refresh()
                 }
-                store.becameActive()
                 celebrateTenKIfNeeded()
             case .background:
                 store.flushToDisk()
@@ -267,6 +311,19 @@ struct TodayScreen: View {
                 header(for: day)
                     .padding(.top, 4)
                     .padding(.bottom, 6)
+                if let note = friends.nudgeDeliveryNote {
+                    Button(note) {
+                        guard let url = URL(string: UIApplication.openNotificationSettingsURLString) else { return }
+                        UIApplication.shared.open(url)
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(Color.white.opacity(0.72))
+                    .multilineTextAlignment(.leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 20)
+                    .padding(.bottom, 4)
+                }
                 if store.usingSample {
                     Button("Use live steps", action: store.useLiveWalk)
                         .buttonStyle(.bordered)
@@ -284,19 +341,47 @@ struct TodayScreen: View {
                     friends: chartFriends,
                     goal: goal,
                     userName: friends.displayName,
+                    userPhoto: account.photo,
+                    portraits: friends.memberPhotos,
                     onBegin: beginScrub(at:),
                     onChange: updateScrub(at:),
-                    onEnd: endScrub
+                    onEnd: endScrub,
+                    onNudge: { code in
+                        await friends.nudge(code: code)
+                    }
                 )
+                .task(id: friends.friends.map(\.id).joined(separator: ",")) {
+                    for friend in friends.friends {
+                        await friends.loadMemberPhoto(recordName: friend.id)
+                    }
+                }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                weekBars(chartHeight: max(56, sixth - 36))
-                    .frame(height: sixth)
-                    .padding(.horizontal, 8)
+                weekBars(chartHeight: (sixth + 22) * 0.8)
+                    .frame(height: (sixth + 22) * 0.8 + 26)
+                    .padding(.top, 20)
+                    .overlay(alignment: .topTrailing) {
+                        PortraitSizeControl()
+                            .padding(.top, 6)
+                    }
+                Text("My Groups")
+                    .font(.system(size: 18, weight: .bold))
+                    .foregroundStyle(.white)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .frame(height: 26)
+                    .padding(.leading, 16)
+                    .padding(.top, 10)
+                    .padding(.bottom, 10)
+                Color.clear
+                    .frame(height: 36.4)
+                    .allowsHitTesting(false)
             }
             .frame(width: geo.size.width, height: geo.size.height, alignment: .top)
         }
         .sheet(isPresented: $showFriends) {
             FriendsSheet()
+        }
+        .sheet(item: folderSheet) { folder in
+            FriendFolderSheet(folderID: folder.id)
         }
         .onChange(of: showFriends) { _, show in
             guard show else {
@@ -319,11 +404,21 @@ struct TodayScreen: View {
                 week[index].steps = steps
             }
         }
+        .onChange(of: store.day?.date) { _, _ in
+            Task { await catchNewDay() }
+        }
+    }
+
+    private var folderSheet: Binding<FriendFolder?> {
+        Binding(
+            get: { friends.folders.first(where: { $0.id == folderSheetID }) },
+            set: { folderSheetID = $0?.id }
+        )
     }
 
     private var chartFriends: [FriendCurve] {
         if store.usingSample { return [] }
-        if viewingToday { return coloredLikeTheList(friends.friends) }
+        if viewingToday { return coloredLikeTheList(friends.visibleFriends(from: friends.friends)) }
         return pastFriends
     }
 
@@ -376,7 +471,7 @@ struct TodayScreen: View {
         }
         let steps = week.first { Calendar.current.isDate($0.date, inSameDayAs: day) }?.steps
         let average = store.averageCurve(on: day)
-            pastFriends = coloredLikeTheList(storedFriends(on: day))
+            pastFriends = coloredLikeTheList(friends.visibleFriends(from: storedFriends(on: day)))
             if store.usingSample {
             pastDay = DayCharts.sampleDay(on: day, steps: steps ?? 0, average: average)
             return
@@ -386,22 +481,36 @@ struct TodayScreen: View {
             let loaded = await DayCharts.ownDay(on: day, steps: steps, average: average, countAll: StepSource.countsAll())
             guard Calendar.current.isDate(selectedDate, inSameDayAs: day) else { return }
             pastDay = loaded
-            pastFriends = coloredLikeTheList(storedFriends(on: day))
+            pastFriends = coloredLikeTheList(friends.visibleFriends(from: storedFriends(on: day)))
         }
     }
 
     private func storedFriends(on date: Date) -> [FriendCurve] {
         let key = dayKey(date)
-        return friendWeeks.compactMap { week in
-            guard let samples = week.curves[key], samples.contains(where: { $0.steps > 0 }) else { return nil }
-            return FriendCurve(id: week.id, name: week.name, colorIndex: week.colorIndex, samples: samples)
+        let start = Calendar.current.startOfDay(for: date)
+        let end = Calendar.current.date(byAdding: .day, value: 1, to: start)?.addingTimeInterval(-60) ?? start
+        return friends.friends.compactMap { friend in
+            guard let past = friends.pastDays[friend.id] else { return nil }
+            let samples: [FriendSample]
+            if let curve = past.curves[key], curve.contains(where: { $0.steps > 0 }) {
+                samples = curve
+            } else if let total = past.totals.first(where: { Calendar.current.isDate($0.date, inSameDayAs: start) }),
+                      total.steps > 0 {
+                samples = [
+                    FriendSample(id: 0, date: start, steps: 0),
+                    FriendSample(id: 1, date: end, steps: total.steps)
+                ]
+            } else {
+                return nil
+            }
+            return FriendCurve(id: friend.id, name: friend.name, colorIndex: friend.colorIndex, samples: samples)
         }
     }
 
     private var friendWeekMarks: [FriendWeekMark] {
         let today = Calendar.current.startOfDay(for: Date())
-        return friends.friends.enumerated().compactMap { index, friend in
-            var days = friendWeeks.first { $0.id == friend.id }?.totals ?? []
+        return friends.visibleFriends(from: friends.friends).enumerated().compactMap { index, friend in
+            var days = friends.pastDays[friend.id]?.totals ?? []
             if friend.steps > 0 {
                 if let slot = days.firstIndex(where: { Calendar.current.isDate($0.date, inSameDayAs: today) }) {
                     days[slot].steps = max(days[slot].steps, friend.steps)
@@ -410,7 +519,7 @@ struct TodayScreen: View {
                 }
             }
             days.sort { $0.date < $1.date }
-            guard !days.isEmpty else { return nil }
+            guard days.contains(where: { $0.steps > 0 }) else { return nil }
             return FriendWeekMark(id: friend.id, name: friend.name, colorIndex: index, days: days)
         }
     }
@@ -425,13 +534,11 @@ struct TodayScreen: View {
     }
 
     private func reloadFriendCharts() async {
-        guard !store.usingSample else {
-            friendWeeks = []
-            return
-        }
-        friendWeeks = await DayCharts.loadWeek(friends.friends)
+        guard !store.usingSample else { return }
+        let weeks = await DayCharts.loadWeek(friends.friends)
+        friends.adoptCharts(weeks)
         guard !viewingToday else { return }
-        pastFriends = coloredLikeTheList(storedFriends(on: selectedDate))
+        pastFriends = coloredLikeTheList(friends.visibleFriends(from: storedFriends(on: selectedDate)))
     }
 
     private func scheduleChartSync() {
@@ -440,29 +547,56 @@ struct TodayScreen: View {
         chartSync = Task {
             try? await Task.sleep(nanoseconds: 45_000_000_000)
             guard !Task.isCancelled else { return }
-            await DayCharts.publishRecent(code: friends.code, countAll: StepSource.countsAll())
+            let curves = await DayCharts.publishRecent(code: friends.code, countAll: StepSource.countsAll())
+            await friends.publishChartHistory(curves)
             await reloadFriendCharts()
         }
     }
 
     private func weekBars(chartHeight: CGFloat) -> some View {
         WeekBarChart(
-            days: week.isEmpty ? WeekSteps.placeholder() : week,
+            days: week.isEmpty ? WeekSteps.placeholder(length: WeekSteps.historyDays) : week,
             goal: goal,
             chartHeight: chartHeight,
             selected: selectedDate,
-            friends: friendWeekMarks,
+            friends: coloredWeekBars ? friendWeekMarks : [],
             onSelect: selectDay
         )
         .padding(.horizontal, 16)
+        .background {
+            GeometryReader { proxy in
+                Color.clear.preference(key: WeekChartFrameKey.self, value: proxy.frame(in: .global))
+            }
+        }
+    }
+
+    /// The screen keeps the day it was opened on. After midnight that day is yesterday,
+    /// so follow today again and rebuild the week unless a past day was opened on purpose.
+    private func catchNewDay() async {
+        let calendar = Calendar.current
+        let today = calendar.startOfDay(for: Date())
+        if pastDay == nil, !calendar.isDate(selectedDate, inSameDayAs: today) {
+            selectedDate = today
+            pastFriends = []
+            pastScrub = nil
+        }
+        await reloadWeek()
     }
 
     private func reloadWeek() async {
         if store.usingSample {
-            week = WeekSteps.sample(todaySteps: store.day?.stats.steps ?? 8_000)
-        } else {
-            week = await WeekSteps.fetch(countAll: StepSource.countsAll(), todaySteps: store.day?.stats.steps)
+            week = WeekSteps.sample(todaySteps: store.day?.stats.steps ?? 8_000, length: WeekSteps.historyDays)
+            return
         }
+        let cached = WeekSteps.cached(length: WeekSteps.historyDays)
+        if week.isEmpty, cached.contains(where: { $0.steps > 0 }) {
+            week = cached
+        }
+        week = await WeekSteps.fetch(
+            countAll: StepSource.countsAll(),
+            todaySteps: store.day?.stats.steps,
+            length: WeekSteps.historyDays
+        )
     }
 
     private func header(for day: WalkDay) -> some View {
@@ -660,9 +794,18 @@ private struct HeaderHeightKey: PreferenceKey {
     }
 }
 
+private struct WeekChartFrameKey: PreferenceKey {
+    static var defaultValue: CGRect = .zero
+    static func reduce(value: inout CGRect, nextValue: () -> CGRect) {
+        let next = nextValue()
+        if next != .zero { value = next }
+    }
+}
+
 private struct SearchPager: UIViewRepresentable {
     var enabled: Bool
     var searchOpen: Bool
+    var ignoredFrame: CGRect
     var onHold: () -> Void
     var onMove: (CGFloat) -> Void
     var onEnd: (CGFloat, CGFloat) -> Void
@@ -674,6 +817,7 @@ private struct SearchPager: UIViewRepresentable {
         view.onEnd = onEnd
         view.isEnabled = enabled
         view.searchOpen = searchOpen
+        view.ignoredFrame = ignoredFrame
         return view
     }
 
@@ -683,6 +827,7 @@ private struct SearchPager: UIViewRepresentable {
         view.onEnd = onEnd
         view.isEnabled = enabled
         view.searchOpen = searchOpen
+        view.ignoredFrame = ignoredFrame
     }
 
     static func dismantleUIView(_ view: SearchPagerView, coordinator: ()) {
@@ -696,6 +841,7 @@ private final class SearchPagerView: UIView, UIGestureRecognizerDelegate {
     var onEnd: ((CGFloat, CGFloat) -> Void)?
     var isEnabled = true
     var searchOpen = false
+    var ignoredFrame: CGRect = .zero
     private var pan: UIPanGestureRecognizer?
     private var holdObserver: NSObjectProtocol?
 
@@ -747,7 +893,7 @@ private final class SearchPagerView: UIView, UIGestureRecognizerDelegate {
         guard isEnabled, !ChartHold.active, let pan = gestureRecognizer as? UIPanGestureRecognizer else { return false }
         let velocity = pan.velocity(in: window)
         guard abs(velocity.x) > abs(velocity.y) else { return false }
-        return searchOpen ? velocity.x > 0 : velocity.x < 0
+        return searchOpen && velocity.x > 0
     }
 
     func gestureRecognizer(
@@ -760,6 +906,7 @@ private final class SearchPagerView: UIView, UIGestureRecognizerDelegate {
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
         guard isEnabled, !ChartHold.active else { return false }
         if touch.location(in: window).y < 8 { return false }
+        if ignoredFrame.width > 1, ignoredFrame.contains(touch.location(in: nil)) { return false }
         var view = touch.view
         while let current = view {
             if current is UITextField || current is UIControl { return false }
