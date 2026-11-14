@@ -28,7 +28,30 @@ final class StepsAppDelegate: NSObject, UIApplicationDelegate, UNUserNotificatio
     ) -> Bool {
         UNUserNotificationCenter.current().delegate = self
         application.registerForRemoteNotifications()
+        Task { @MainActor in
+            await HealthKitService.shared.enableStepDelivery {
+                await StepRefresh.persistLatest()
+            }
+        }
         return true
+    }
+
+    func applicationWillResignActive(_ application: UIApplication) {
+        MainActor.assumeIsolated {
+            StepRefresh.publishWidget?()
+        }
+    }
+
+    func applicationDidEnterBackground(_ application: UIApplication) {
+        MainActor.assumeIsolated {
+            StepRefresh.pushWidgetOnExit?()
+        }
+    }
+
+    func applicationWillTerminate(_ application: UIApplication) {
+        MainActor.assumeIsolated {
+            StepRefresh.pushWidgetOnExit?()
+        }
     }
 
     func applicationDidBecomeActive(_ application: UIApplication) {

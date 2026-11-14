@@ -162,20 +162,16 @@ final class AccountStore {
 
     private static func credentialState(for userID: String) async -> ASAuthorizationAppleIDProvider.CredentialState? {
         let provider = ASAuthorizationAppleIDProvider()
-        return await withTaskGroup(of: ASAuthorizationAppleIDProvider.CredentialState?.self) { group in
-            group.addTask {
-                try? await provider.credentialState(forUserID: userID)
+        return await withCheckedContinuation { continuation in
+            let gate = FirstResume()
+            Task {
+                let state = try? await provider.credentialState(forUserID: userID)
+                gate.run { continuation.resume(returning: state) }
             }
-            group.addTask {
+            Task {
                 try? await Task.sleep(nanoseconds: 4_000_000_000)
-                return nil
+                gate.run { continuation.resume(returning: nil) }
             }
-            guard let first = await group.next() else {
-                group.cancelAll()
-                return nil
-            }
-            group.cancelAll()
-            return first
         }
     }
 }

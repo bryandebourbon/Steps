@@ -1,12 +1,47 @@
 import Foundation
 import HealthKit
+import UIKit
+
+struct HealthStepReading {
+    /// Deduped steps from every source Health has saved.
+    var steps: Int
+    /// Steps Health has already saved from this iPhone. Nil if that source could not be picked out.
+    var phoneSteps: Int?
+}
 
 @MainActor
 final class HealthKitService {
+    static let shared = HealthKitService()
+
     private let store = HKHealthStore()
+    private var stepObserver: HKObserverQuery?
+    private var onSteps: (() async -> Void)?
 
     static var isAvailable: Bool {
         HKHealthStore.isHealthDataAvailable()
+    }
+
+    /// Wakes the app when Health saves new steps, including while it is suspended.
+    func enableStepDelivery(onUpdate: @escaping () async -> Void) async {
+        onSteps = onUpdate
+        _ = await requestReadAccess()
+        guard let type = HKQuantityType.quantityType(forIdentifier: .stepCount) else { return }
+        if stepObserver == nil {
+            let query = HKObserverQuery(sampleType: type, predicate: nil) { [weak self] _, completion, error in
+                let finish = completion
+                if error != nil {
+                    finish()
+                    return
+                }
+                Task { @MainActor in
+                    await self?.onSteps?()
+                    finish()
+                }
+            }
+            stepObserver = query
+            store.execute(query)
+        }
+        store.enableBackgroundDelivery(for: type, frequency: .immediate) { _, _ in }
     }
 
     func requestReadAccess() async -> Bool {
@@ -38,6 +73,25 @@ final class HealthKitService {
     func todayTotals() async -> LiveTotals? {
         let start = Calendar.current.startOfDay(for: Date())
         return await totals(from: start, to: Date())
+    }
+
+    /// Deduped Health total, and the portion Health has already stored for this iPhone.
+    func stepReading(from start: Date, to end: Date) async -> HealthStepReading? {
+        guard Self.isAvailable, end > start else { return nil }
+        guard let type = HKQuantityType.quantityType(forIdentifier: .stepCount) else { return nil }
+        let predicate = HKQuery.predicateForSamples(withStart: start, end: end, options: .strictStartDate)
+        let phoneName = UIDevice.current.name
+        async let steps = cumulativeSteps(type, predicate: predicate)
+        async let phone = phoneSteps(type, predicate: predicate, phoneName: phoneName)
+        guard let steps = await steps else { return nil }
+        switch await phone {
+        case .failed:
+            return nil
+        case .unknown:
+            return HealthStepReading(steps: steps, phoneSteps: nil)
+        case .steps(let phoneSteps):
+            return HealthStepReading(steps: steps, phoneSteps: phoneSteps)
+        }
     }
 
     func totals(from start: Date, to end: Date) async -> LiveTotals? {
@@ -115,6 +169,81 @@ final class HealthKitService {
             }
             store.execute(query)
         }
+    }
+
+    private func cumulativeSteps(_ type: HKQuantityType, predicate: NSPredicate) async -> Int? {
+        await withCheckedContinuation { continuation in
+            let query = HKStatisticsQuery(
+                quantityType: type,
+                quantitySamplePredicate: predicate,
+                options: .cumulativeSum
+            ) { _, stats, error in
+                if error != nil {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                let value = stats?.sumQuantity()?.doubleValue(for: .count()) ?? 0
+                continuation.resume(returning: Int(value))
+            }
+            store.execute(query)
+        }
+    }
+
+    private enum PhoneHealthCount {
+        case failed
+        case unknown
+        case steps(Int)
+    }
+
+    /// Steps Health attributed to this iPhone. Watch and other phones stay out of this number.
+    private func phoneSteps(
+        _ type: HKQuantityType,
+        predicate: NSPredicate,
+        phoneName: String
+    ) async -> PhoneHealthCount {
+        await withCheckedContinuation { continuation in
+            let query = HKStatisticsQuery(
+                quantityType: type,
+                quantitySamplePredicate: predicate,
+                options: [.cumulativeSum, .separateBySource]
+            ) { _, stats, error in
+                if error != nil || stats == nil {
+                    continuation.resume(returning: .failed)
+                    return
+                }
+                let sources = stats?.sources ?? []
+                if sources.isEmpty {
+                    continuation.resume(returning: .steps(0))
+                    return
+                }
+                let exact = sources.filter { Self.isThisPhone($0, phoneName: phoneName) }
+                let iphones = sources.filter { $0.bundleIdentifier == "com.apple.health" }
+                let chosen: [HKSource]
+                if !exact.isEmpty {
+                    chosen = exact
+                } else if iphones.count == 1 {
+                    chosen = iphones
+                } else if iphones.isEmpty {
+                    continuation.resume(returning: .steps(0))
+                    return
+                } else {
+                    continuation.resume(returning: .unknown)
+                    return
+                }
+                let steps = chosen.reduce(0) { sum, source in
+                    let value = stats?.sumQuantity(for: source)?.doubleValue(for: .count()) ?? 0
+                    return sum + Int(value)
+                }
+                continuation.resume(returning: .steps(steps))
+            }
+            store.execute(query)
+        }
+    }
+
+    /// The iPhone recorder uses this bundle id. A watch uses the same prefix plus a device id.
+    private nonisolated static func isThisPhone(_ source: HKSource, phoneName: String) -> Bool {
+        guard source.bundleIdentifier == "com.apple.health" else { return false }
+        return source.name == phoneName
     }
 
     private func sum(

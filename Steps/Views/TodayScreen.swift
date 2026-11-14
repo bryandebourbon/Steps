@@ -27,6 +27,7 @@ struct TodayScreen: View {
     @State private var pastScrub: Date?
     @State private var weekChartFrame: CGRect = .zero
     @State private var folderSheetID: String?
+    @State private var showChartSettings = false
     @AppStorage(ChartBars.coloredKey, store: UserDefaults(suiteName: StepGoal.suite))
     private var coloredWeekBars = false
 
@@ -162,6 +163,10 @@ struct TodayScreen: View {
             celebrateTenKIfNeeded()
         }
         .task {
+            returnToToday()
+            await store.load()
+            celebrateTenKIfNeeded()
+            if let day = store.day { friends.note(day) }
             let revoked = await account.restore()
             await friends.ensureIdentity()
             if revoked {
@@ -182,9 +187,6 @@ struct TodayScreen: View {
             }
             friends.start(day: store.day)
             celebrateTenKIfNeeded()
-            await store.load()
-            celebrateTenKIfNeeded()
-            if let day = store.day { friends.note(day) }
             if account.isSignedIn {
                 await syncOfficialProfile(includePhoto: true, force: true)
             }
@@ -239,20 +241,15 @@ struct TodayScreen: View {
         .onChange(of: scenePhase) { _, phase in
             switch phase {
             case .active:
-                Task {
-                    await store.becameActive()
-                    await catchNewDay()
-                    await friends.ensureIdentity()
-                    await friends.refreshNudgeDelivery()
-                    await friends.fetchThenUpdateWidget()
-                    await WalkReminder.refresh()
-                }
-                celebrateTenKIfNeeded()
+                reopenOnToday()
             case .background:
+                store.pauseStepUpdates()
                 store.flushToDisk()
+                store.pushWidgetOnExit()
                 if let day = store.day { friends.publishNow(day) }
             case .inactive:
                 store.flushToDisk()
+                store.publishToWidget()
             default:
                 break
             }
@@ -262,9 +259,15 @@ struct TodayScreen: View {
     private func celebrateTenKIfNeeded() {
         guard scenePhase == .active else { return }
         guard !showTenKConfetti else { return }
-        guard tenKOrigin != nil else { return }
         guard case .ready = store.loadState, let day = store.day else { return }
         guard TenKCelebration.shouldCelebrate(steps: day.stats.steps, day: day.date, isSample: store.usingSample) else { return }
+        let today = Calendar.current.startOfDay(for: Date())
+        if !Calendar.current.isDate(selectedDate, inSameDayAs: today) {
+            tenKOrigin = nil
+            selectDay(today)
+            return
+        }
+        guard tenKOrigin != nil else { return }
         TenKCelebration.markCelebrated(day.date)
         playConfetti()
     }
@@ -310,7 +313,7 @@ struct TodayScreen: View {
             VStack(spacing: 0) {
                 header(for: day)
                     .padding(.top, 4)
-                    .padding(.bottom, 6)
+                    .padding(.bottom, 3)
                 if let note = friends.nudgeDeliveryNote {
                     Button(note) {
                         guard let url = URL(string: UIApplication.openNotificationSettingsURLString) else { return }
@@ -348,7 +351,8 @@ struct TodayScreen: View {
                     onEnd: endScrub,
                     onNudge: { code in
                         await friends.nudge(code: code)
-                    }
+                    },
+                    onHoldYou: openAccount
                 )
                 .task(id: friends.friends.map(\.id).joined(separator: ",")) {
                     for friend in friends.friends {
@@ -359,18 +363,7 @@ struct TodayScreen: View {
                 weekBars(chartHeight: (sixth + 22) * 0.8)
                     .frame(height: (sixth + 22) * 0.8 + 26)
                     .padding(.top, 20)
-                    .overlay(alignment: .topTrailing) {
-                        PortraitSizeControl()
-                            .padding(.top, 6)
-                    }
-                Text("My Groups")
-                    .font(.system(size: 18, weight: .bold))
-                    .foregroundStyle(.white)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .frame(height: 26)
-                    .padding(.leading, 16)
-                    .padding(.top, 10)
-                    .padding(.bottom, 10)
+                    .padding(.bottom, 14)
                 Color.clear
                     .frame(height: 36.4)
                     .allowsHitTesting(false)
@@ -570,15 +563,31 @@ struct TodayScreen: View {
         }
     }
 
-    /// The screen keeps the day it was opened on. After midnight that day is yesterday,
-    /// so follow today again and rebuild the week unless a past day was opened on purpose.
+    /// Cold launch and every return to the app show today and read steps again.
+    private func reopenOnToday() {
+        returnToToday()
+        Task {
+            await store.becameActive()
+            await reloadWeek()
+            await friends.ensureIdentity()
+            await friends.refreshNudgeDelivery()
+            await friends.fetchThenUpdateWidget()
+            await WalkReminder.refresh()
+        }
+        celebrateTenKIfNeeded()
+    }
+
+    private func returnToToday() {
+        selectDay(Calendar.current.startOfDay(for: Date()))
+    }
+
+    /// After midnight the stored day is yesterday, so follow today again
+    /// unless a past day was opened on purpose during this visit.
     private func catchNewDay() async {
         let calendar = Calendar.current
         let today = calendar.startOfDay(for: Date())
         if pastDay == nil, !calendar.isDate(selectedDate, inSameDayAs: today) {
-            selectedDate = today
-            pastFriends = []
-            pastScrub = nil
+            returnToToday()
         }
         await reloadWeek()
     }
@@ -610,14 +619,41 @@ struct TodayScreen: View {
                     stepCount
                     Spacer(minLength: 8)
                     Button {
-                        showFriends = true
-                        if let day = store.day { friends.publishNow(day) }
+                        showChartSettings = true
                     } label: {
-                        accountButton
+                        Image(systemName: "gearshape")
+                            .font(.system(size: 18, weight: .semibold))
+                            .frame(width: 36, height: 36)
                     }
                     .buttonStyle(.plain)
                     .foregroundStyle(.white)
-                    .accessibilityLabel("Account")
+                    .accessibilityLabel("Settings")
+                    .popover(isPresented: $showChartSettings, attachmentAnchor: .point(.bottom), arrowEdge: .top) {
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 14) {
+                                Text("Circle size")
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                PortraitSizeControl()
+                                Text("Line thickness")
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                LineWidthControl()
+                                Text("Dash")
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                DashThicknessControl()
+                                Text("Photo border")
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                PhotoBorderControl()
+                            }
+                            .padding(16)
+                        }
+                        .frame(maxHeight: 420)
+                        .presentationCompactAdaptation(.popover)
+                        .preferredColorScheme(.dark)
+                    }
                     Button {
                         openSearch()
                     } label: {
@@ -639,20 +675,9 @@ struct TodayScreen: View {
             .layoutPriority(1)
     }
 
-    @ViewBuilder
-    private var accountButton: some View {
-        if account.isSignedIn {
-            FaceAvatar(
-                image: account.photo,
-                name: account.name.isEmpty ? friends.displayName : account.name,
-                size: 32
-            )
-            .frame(width: 32, height: 32)
-        } else {
-            Image(systemName: "person.2")
-                .font(.system(size: 18, weight: .semibold))
-                .frame(width: 32, height: 32)
-        }
+    private func openAccount() {
+        showFriends = true
+        if let day = store.day { friends.publishNow(day) }
     }
 
     private func scheduleProfileSync() {
@@ -736,7 +761,7 @@ private final class StepCountCanvas: UIView {
     var naturalSize: CGSize {
         let font = face
         let width = textWidth(steps, font: font) + gap + textWidth("steps", font: wordFace) * wordScale
-        let height = font.capHeight + abs(font.descender)
+        let height = font.capHeight + abs(font.descender) / 2
         return CGSize(width: ceil(width), height: ceil(height))
     }
 
@@ -745,7 +770,7 @@ private final class StepCountCanvas: UIView {
         let natural = naturalSize
         guard natural.width > 0, natural.height > 0 else { return }
         let font = face
-        let descent = abs(font.descender)
+        let descent = abs(font.descender) / 2
         let numberWidth = textWidth(steps, font: font)
         let fit = rect.width / natural.width
 

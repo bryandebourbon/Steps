@@ -4,26 +4,45 @@ struct FriendFoldersRow: View {
     @Environment(FriendStore.self) private var friends
     var onEdit: () -> Void
     var onAdd: () -> Void
+    @State private var lastTap: (id: String, time: Date)?
 
     var body: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8.4) {
-                ForEach(friends.folders) { folder in
-                    Button {
-                        friends.selectedFolderID = folder.id
-                    } label: {
-                        pill(folder.name, selected: friends.selectedFolderID == folder.id)
+        HStack(spacing: 8.4) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8.4) {
+                    ForEach(friends.folders) { folder in
+                        let selected = friends.selectedFolderID == folder.id
+                        Button {
+                            open(folder)
+                        } label: {
+                            pill(folder.name, selected: selected)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(folder.name)
+                        .accessibilityHint(selected ? "Edits this group" : "Shows this group. Tap again to edit.")
+                        .accessibilityAddTraits(selected ? .isSelected : [])
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(folder.name)
-                    .accessibilityAddTraits(friends.selectedFolderID == folder.id ? .isSelected : [])
                 }
-                textButton("Add", action: onAdd)
-                textButton("Edit", action: onEdit)
+                .padding(.leading, 16)
+                .padding(.trailing, 4)
             }
-            .padding(.horizontal, 16)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            textButton("Add group", action: onAdd)
+                .fixedSize()
+                .padding(.trailing, 16)
         }
         .frame(height: 36.4)
+    }
+
+    private func open(_ folder: FriendFolder) {
+        let now = Date()
+        let alreadySelected = friends.selectedFolderID == folder.id
+        let doubleTap = lastTap?.id == folder.id && now.timeIntervalSince(lastTap?.time ?? .distantPast) < 0.4
+        lastTap = (folder.id, now)
+        friends.selectedFolderID = folder.id
+        if alreadySelected || doubleTap {
+            onEdit()
+        }
     }
 
     private func textButton(_ title: String, action: @escaping () -> Void) -> some View {

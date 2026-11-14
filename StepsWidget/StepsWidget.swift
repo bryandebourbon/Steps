@@ -7,7 +7,7 @@ import SwiftUI
 import UIKit
 import WidgetKit
 
-private struct StepSample: Identifiable {
+private struct StepSample: Identifiable, Sendable {
     let id: Int
     let date: Date
     let steps: Int
@@ -230,7 +230,7 @@ private struct StepsProvider: AppIntentTimelineProvider {
         }
         let midnight = calendar.date(byAdding: .day, value: 1, to: calendar.startOfDay(for: now))
             ?? now.addingTimeInterval(60 * 60)
-        let refresh = min(now.addingTimeInterval(60 * 60), midnight.addingTimeInterval(5))
+        let refresh = min(now.addingTimeInterval(15 * 60), midnight.addingTimeInterval(5))
         return Timeline(entries: entries, policy: .after(refresh))
     }
 
@@ -272,7 +272,7 @@ private struct StepsProvider: AppIntentTimelineProvider {
         entry.titleSpacing = configuration.titleSpacing.points
         WidgetFriends.filter(&entry.friends, to: configuration.people)
         if configuration.showWeekChart {
-            entry.week = await WidgetWeek.load(todaySteps: entry.steps)
+            entry.week = WidgetWeek.load(todaySteps: entry.steps)
             let friends = WidgetWeek.coloredBars ? WidgetFriends.weekShares(in: configuration.people) : [:]
             WidgetWeek.attachShares(&entry.week, friends: friends)
         }
@@ -284,6 +284,7 @@ struct StepsChartWidget: Widget {
     var body: some WidgetConfiguration {
         AppIntentConfiguration(kind: StepsChartWidget.kind, intent: StepsWidgetConfig.self, provider: StepsProvider()) { entry in
             StepsChartWidgetView(entry: entry)
+                .invalidatableContent()
         }
         .configurationDisplayName("Steps")
         .description("Today’s steps, with friends behind your line.")
@@ -824,68 +825,75 @@ struct RefreshStepsIntent: AppIntent {
     static var openAppWhenRun = false
 
     func perform() async throws -> some IntentResult {
-        guard WidgetRefresh.claim() else { return .result() }
-        defer { WidgetRefresh.finish() }
-        await WidgetRefresh.pull()
-        WidgetCenter.shared.reloadAllTimelines()
+        guard WidgetRefresh.begin() else { return .result() }
+        defer { WidgetRefresh.end() }
+        await WidgetRefresh.refreshSteps(includeHealth: true)
+        WidgetCenter.shared.reloadTimelines(ofKind: StepsChartWidget.kind)
         return .result()
     }
 }
 
 private enum WidgetRefresh {
-    private static let gap: TimeInterval = 2
-    private static let stampKey = "steps.widget.lastRefresh"
     private static let lock = NSLock()
     private static var inFlight = false
 
-    /// First tap runs. Further taps are ignored while a refresh is running and for two seconds after it starts.
-    static func claim() -> Bool {
+    static func begin() -> Bool {
         lock.lock()
         defer { lock.unlock() }
         guard !inFlight else { return false }
-        let defaults = UserDefaults(suiteName: WidgetSnapshot.suite)
-        let last = defaults?.object(forKey: stampKey) as? Date ?? .distantPast
-        guard Date().timeIntervalSince(last) >= gap else { return false }
         inFlight = true
-        defaults?.set(Date(), forKey: stampKey)
         return true
     }
 
-    static func finish() {
+    static func end() {
         lock.lock()
         inFlight = false
-        UserDefaults(suiteName: WidgetSnapshot.suite)?.set(Date(), forKey: stampKey)
         lock.unlock()
     }
 
-    static func pull() async {
+    /// Phone steps come back immediately. Health is optional because its query can stall the button.
+    static func refreshSteps(includeHealth: Bool) async {
         let start = Calendar.current.startOfDay(for: Date())
         let now = Date()
-        async let stepsUpdate: Void = updateSteps(start: start, now: now)
-        async let friendsUpdate: Void = WidgetFriends.refresh(today: start)
-        await stepsUpdate
-        await friendsUpdate
+        await updateSteps(start: start, now: now, includeHealth: includeHealth)
     }
 
-    private static func updateSteps(start: Date, now: Date) async {
-        let current = WidgetSnapshot.load(today: start)
-        let previous = current?.steps ?? current?.points.last?.steps ?? 0
-        if countsAllDevices() {
-            if let curve = await healthCurve(from: start, to: now),
-               curve.steps >= previous,
-               curve.steps > 0 || previous == 0 {
-                saveSteps(start: start, steps: curve.steps, points: curve.points)
-                return
+    private static func updateSteps(start: Date, now: Date, includeHealth: Bool) async {
+        var current = WidgetSnapshot.load(today: start)
+        var previous = current?.steps ?? current?.points.last?.steps ?? 0
+        let phone = await pedometerTotal(from: start, to: now) ?? 0
+        if phone > previous {
+            current = saveExtended(start: start, now: now, total: phone, current: current) ?? current
+            previous = max(previous, current?.steps ?? 0)
+        }
+        guard includeHealth, countsAllDevices() else { return }
+        guard let health = await healthCurveLimited(from: start, to: now) else { return }
+        if let saved = WidgetSnapshot.load(today: start) {
+            current = saved
+            previous = max(previous, saved.steps)
+        }
+        let total = max(health.steps, phone, previous)
+        guard total > previous, total > 0 else { return }
+        if health.steps >= phone {
+            var points = health.points
+            if points.last?.steps != total {
+                if let last = points.last {
+                    points[points.count - 1] = StepSample(id: last.id, date: now, steps: total)
+                } else {
+                    points = [
+                        StepSample(id: 0, date: start, steps: 0),
+                        StepSample(id: 1, date: now, steps: total)
+                    ]
+                }
             }
+            saveSteps(start: start, steps: total, points: points)
+            return
         }
-        let pedometer = await pedometerTotal(from: start, to: now)
-        let total: Int?
-        if let pedometer {
-            total = pedometer
-        } else {
-            total = await healthTotal(from: start, to: now)
-        }
-        guard let total, total >= previous else { return }
+        _ = saveExtended(start: start, now: now, total: total, current: current)
+    }
+
+    private static func saveExtended(start: Date, now: Date, total: Int, current: WidgetSnapshot?) -> WidgetSnapshot? {
+        guard total > 0 else { return current }
         var points = current?.points ?? []
         if points.isEmpty {
             points = [StepSample(id: 0, date: start, steps: 0)]
@@ -896,19 +904,45 @@ private enum WidgetRefresh {
             points.append(StepSample(id: points.count, date: now, steps: total))
         }
         saveSteps(start: start, steps: total, points: points)
+        return WidgetSnapshot.load(today: start)
+    }
+
+    /// Gives up on Health if it has not answered in a few seconds. A stuck query must not hold the button.
+    private static func healthCurveLimited(from start: Date, to end: Date) async -> (steps: Int, points: [StepSample])? {
+        await firstResult(wait: 3) {
+            await healthCurve(from: start, to: end)
+        }
+    }
+
+    /// Returns whichever finishes first. The loser is not awaited, so a query that never calls back cannot stall the widget.
+    private static func firstResult<T: Sendable>(
+        wait seconds: Double,
+        _ work: @escaping @Sendable () async -> T?
+    ) async -> T? {
+        await withCheckedContinuation { continuation in
+            let gate = ResumeOnce()
+            let task = Task {
+                let result = await work()
+                gate.run { continuation.resume(returning: result) }
+            }
+            Task {
+                try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+                task.cancel()
+                gate.run { continuation.resume(returning: nil) }
+            }
+        }
     }
 
     private static func saveSteps(start: Date, steps: Int, points: [StepSample]) {
+        if let existing = WidgetSnapshot.load(today: start), existing.steps > steps { return }
         let snapshot = WidgetSnapshot(
             dayStart: start,
             steps: steps,
             offsets: points.map { $0.date.timeIntervalSince(start) },
             stepsSeries: points.map(\.steps)
         )
-        guard let defaults = UserDefaults(suiteName: WidgetSnapshot.suite),
-              let data = try? JSONEncoder().encode(snapshot) else { return }
-        defaults.set(data, forKey: WidgetSnapshot.key)
-        defaults.synchronize()
+        guard let data = try? JSONEncoder().encode(snapshot) else { return }
+        WidgetSnapshot.store(data)
         CurveCache.save(dayStart: start, steps: steps, points: points)
     }
 
@@ -972,37 +1006,31 @@ private enum WidgetRefresh {
         guard CMPedometer.isStepCountingAvailable() else { return nil }
         let pedometer = CMPedometer()
         return await withCheckedContinuation { continuation in
+            let gate = ResumeOnce()
             pedometer.queryPedometerData(from: start, to: end) { data, error in
                 _ = pedometer
-                guard error == nil, let steps = data?.numberOfSteps.intValue else {
-                    continuation.resume(returning: nil)
-                    return
-                }
-                continuation.resume(returning: steps)
+                let steps = error == nil ? data?.numberOfSteps.intValue : nil
+                gate.run { continuation.resume(returning: steps) }
+            }
+            Task {
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                gate.run { continuation.resume(returning: nil) }
             }
         }
     }
 
-    private static func healthTotal(from start: Date, to end: Date) async -> Int? {
-        guard HKHealthStore.isHealthDataAvailable(),
-              let type = HKQuantityType.quantityType(forIdentifier: .stepCount) else { return nil }
-        let store = HKHealthStore()
-        let predicate = HKQuery.predicateForSamples(withStart: start, end: end, options: .strictStartDate)
-        return await withCheckedContinuation { continuation in
-            let query = HKStatisticsQuery(
-                quantityType: type,
-                quantitySamplePredicate: predicate,
-                options: .cumulativeSum
-            ) { _, stats, error in
-                _ = store
-                guard error == nil, let quantity = stats?.sumQuantity() else {
-                    continuation.resume(returning: nil)
-                    return
-                }
-                continuation.resume(returning: Int(quantity.doubleValue(for: .count()).rounded()))
-            }
-            store.execute(query)
-        }
+}
+
+private final class ResumeOnce: @unchecked Sendable {
+    private let lock = NSLock()
+    private var done = false
+
+    func run(_ body: () -> Void) {
+        lock.lock()
+        let shouldRun = !done
+        if shouldRun { done = true }
+        lock.unlock()
+        if shouldRun { body() }
     }
 }
 
@@ -1011,7 +1039,7 @@ private enum StepsLoader {
         let now = Date()
         let start = Calendar.current.startOfDay(for: now)
         if WidgetSnapshot.load(today: start) == nil {
-            await WidgetRefresh.pull()
+            await WidgetRefresh.refreshSteps(includeHealth: true)
         }
         if let published = WidgetSnapshot.load(today: start) {
             CurveCache.save(dayStart: start, steps: published.steps, points: published.points)
@@ -1075,12 +1103,35 @@ private struct WidgetSnapshot: Codable {
     }
 
     static func load(today: Date) -> WidgetSnapshot? {
-        guard let defaults = UserDefaults(suiteName: suite),
-              let data = defaults.data(forKey: key),
+        guard let data = storedData(),
               let stored = try? JSONDecoder().decode(WidgetSnapshot.self, from: data),
               Calendar.current.isDate(stored.dayStart, inSameDayAs: today),
               stored.offsets.count == stored.stepsSeries.count else { return nil }
         return stored
+    }
+
+    /// The widget keeps its own UserDefaults cache, so a write from the app is easy to miss.
+    /// The file in the shared container is read from disk every time.
+    static func storedData() -> Data? {
+        if let url = fileURL, let data = try? Data(contentsOf: url), !data.isEmpty {
+            return data
+        }
+        return UserDefaults(suiteName: suite)?.data(forKey: key)
+    }
+
+    static func store(_ data: Data) {
+        if let url = fileURL {
+            try? data.write(to: url, options: .atomic)
+        }
+        let defaults = UserDefaults(suiteName: suite)
+        defaults?.set(data, forKey: key)
+        defaults?.synchronize()
+    }
+
+    private static var fileURL: URL? {
+        FileManager.default
+            .containerURL(forSecurityApplicationGroupIdentifier: suite)?
+            .appendingPathComponent("widget-today.json")
     }
 }
 
@@ -1099,27 +1150,17 @@ private enum WidgetWeek {
         var id: Date { date }
     }
 
-    static func load(todaySteps: Int) async -> [Day] {
+    /// Finished days come from the week the app saved. This does not ask Health or iCloud.
+    static func load(todaySteps: Int) -> [Day] {
         let calendar = Calendar.current
         let today = calendar.startOfDay(for: Date())
-        guard let start = calendar.date(byAdding: .day, value: -6, to: today) else { return [] }
-        let yesterday = calendar.date(byAdding: .day, value: -1, to: today) ?? today
+        guard calendar.date(byAdding: .day, value: -6, to: today) != nil else { return [] }
         var stored = WeekBarMemory.load()
-        // The app already saved finished days. Use those instead of asking Health again.
-        if !WeekBarMemory.covers(stored, from: start, until: yesterday) {
-            let end = calendar.date(byAdding: .day, value: 1, to: today) ?? Date()
-            let fresh = countsAllDevices()
-                ? await healthTotals(from: start, to: end)
-                : await pedometerTotals(from: start, through: today)
-            if !fresh.isEmpty {
-                stored = WeekBarMemory.merge(stored, fresh: fresh)
-            }
-        }
         if todaySteps > 0 {
             let key = WeekBarMemory.key(today)
             stored[key] = max(stored[key] ?? 0, todaySteps)
+            WeekBarMemory.save(stored, today: today)
         }
-        WeekBarMemory.save(stored, today: today)
         return days(ending: today, totals: WeekBarMemory.dates(stored))
     }
 
@@ -1183,68 +1224,6 @@ private enum WidgetWeek {
         }
     }
 
-    private static func countsAllDevices() -> Bool {
-        let defaults = UserDefaults(suiteName: WidgetSnapshot.suite)
-        guard defaults?.object(forKey: "steps.countAllDevices") != nil else { return true }
-        return defaults?.bool(forKey: "steps.countAllDevices") ?? true
-    }
-
-    private static func healthTotals(from start: Date, to end: Date) async -> [Date: Int] {
-        guard HKHealthStore.isHealthDataAvailable(),
-              let type = HKQuantityType.quantityType(forIdentifier: .stepCount) else { return [:] }
-        let store = HKHealthStore()
-        let predicate = HKQuery.predicateForSamples(withStart: start, end: end, options: .strictStartDate)
-        return await withCheckedContinuation { continuation in
-            let query = HKStatisticsCollectionQuery(
-                quantityType: type,
-                quantitySamplePredicate: predicate,
-                options: .cumulativeSum,
-                anchorDate: Calendar.current.startOfDay(for: start),
-                intervalComponents: DateComponents(day: 1)
-            )
-            query.initialResultsHandler = { _, collection, error in
-                _ = store
-                guard error == nil, let collection else {
-                    continuation.resume(returning: [:])
-                    return
-                }
-                var totals: [Date: Int] = [:]
-                collection.enumerateStatistics(from: start, to: end) { statistic, _ in
-                    let steps = Int(statistic.sumQuantity()?.doubleValue(for: .count()) ?? 0)
-                    totals[Calendar.current.startOfDay(for: statistic.startDate)] = steps
-                }
-                continuation.resume(returning: totals)
-            }
-            store.execute(query)
-        }
-    }
-
-    private static func pedometerTotals(from start: Date, through today: Date) async -> [Date: Int] {
-        guard CMPedometer.isStepCountingAvailable() else { return [:] }
-        let calendar = Calendar.current
-        let pedometer = CMPedometer()
-        var totals: [Date: Int] = [:]
-        var day = calendar.startOfDay(for: start)
-        let last = calendar.startOfDay(for: today)
-        while day <= last {
-            let end = min(calendar.date(byAdding: .day, value: 1, to: day) ?? day, Date())
-            let steps: Int? = await withCheckedContinuation { continuation in
-                pedometer.queryPedometerData(from: day, to: end) { data, error in
-                    if error != nil || data == nil {
-                        continuation.resume(returning: nil)
-                    } else {
-                        continuation.resume(returning: data?.numberOfSteps.intValue ?? 0)
-                    }
-                }
-            }
-            if let steps {
-                totals[day] = steps
-            }
-            guard let next = calendar.date(byAdding: .day, value: 1, to: day) else { break }
-            day = next
-        }
-        return totals
-    }
 }
 
 /// The same week the app saves in the shared group. Finished days are not read again.
@@ -1278,33 +1257,6 @@ private enum WeekBarMemory {
             totals[day] = max(totals[day] ?? 0, steps)
         }
         return totals
-    }
-
-    static func covers(_ stored: [String: Int], from start: Date, until end: Date) -> Bool {
-        let calendar = Calendar.current
-        var day = calendar.startOfDay(for: start)
-        let stop = calendar.startOfDay(for: end)
-        while day < stop {
-            if stored[key(day)] == nil { return false }
-            guard let next = calendar.date(byAdding: .day, value: 1, to: day) else { return false }
-            day = next
-        }
-        return true
-    }
-
-    static func merge(_ stored: [String: Int], fresh: [Date: Int]) -> [String: Int] {
-        var result = stored
-        let calendar = Calendar.current
-        for (date, steps) in fresh {
-            let dayKey = key(calendar.startOfDay(for: date))
-            let held = result[dayKey]
-            if steps > (held ?? -1) {
-                result[dayKey] = steps
-            } else if held == nil {
-                result[dayKey] = steps
-            }
-        }
-        return result
     }
 
     static func key(_ date: Date) -> String {

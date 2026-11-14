@@ -26,6 +26,9 @@ struct WeekBarChart: View {
         .onChange(of: weeks.count) { _, count in
             if let page, page >= count { self.page = max(count - 1, 0) }
         }
+        .onChange(of: selected) { _, date in
+            reveal(date)
+        }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(accessibilityText)
         .accessibilityAction(named: "Previous week") { shift(-1) }
@@ -33,12 +36,25 @@ struct WeekBarChart: View {
     }
 
     private var weekTitles: some View {
-        Text(title)
+        titleText
             .font(.system(size: 18, weight: .bold))
-            .foregroundStyle(.white)
             .lineLimit(1)
             .frame(maxWidth: .infinity, alignment: .leading)
             .frame(height: 26)
+    }
+
+    /// “This week” plus the selected weekday in the same blue as the bar border.
+    private var titleText: Text {
+        let base = Text(title).foregroundStyle(.white)
+        guard let selectedWeekday else { return base }
+        let blue = Color(red: 0.35, green: 0.72, blue: 1)
+        return base + Text(" \(selectedWeekday)").foregroundStyle(blue)
+    }
+
+    private var selectedWeekday: String? {
+        let slice = weeks.indices.contains(resolvedPage) ? weeks[resolvedPage] : []
+        guard slice.contains(where: { Calendar.current.isDate($0.date, inSameDayAs: selected) }) else { return nil }
+        return selected.formatted(.dateTime.weekday(.wide))
     }
 
     private var weekPages: some View {
@@ -99,7 +115,7 @@ struct WeekBarChart: View {
 
     private func weekPage(_ pageDays: [DaySteps], width: CGFloat) -> some View {
         GeometryReader { geo in
-            let labelHeight: CGFloat = 16
+            let labelHeight: CGFloat = 22
             let maxBarHeight = max(8, geo.size.height - labelHeight)
             let scale = ceiling(for: pageDays)
             let goalY = maxBarHeight * (1 - CGFloat(Double(goal) / scale))
@@ -110,17 +126,24 @@ struct WeekBarChart: View {
                         let hasSteps = day.steps > 0
                         let fraction = min(1, max(0, Double(day.steps) / scale))
                         let barHeight: CGFloat = hasSteps ? max(4, maxBarHeight * CGFloat(fraction)) : 2.5
+                        let isSelected = Calendar.current.isDate(day.date, inSameDayAs: selected)
                         VStack(spacing: 2) {
                             Spacer(minLength: 0)
                             CrossedShareBar(people: shares(for: day), cornerRadius: 5)
-                                .padding(.horizontal, 3)
                                 .frame(height: barHeight)
+                                .overlay {
+                                    if isSelected {
+                                        GlowingBarBorder(cornerRadius: 5)
+                                    }
+                                }
+                                .padding(.horizontal, 3)
                             Text(day.date.formatted(.dateTime.weekday(.narrow)))
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(Color.white.opacity(0.55))
+                                .font(.system(size: 16, weight: .bold))
+                                .foregroundStyle(isSelected ? Color(red: 0.35, green: 0.72, blue: 1) : Color.white.opacity(0.72))
                                 .frame(height: labelHeight - 2, alignment: .bottom)
                         }
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+                        .accessibilityAddTraits(isSelected ? .isSelected : [])
                     }
                 }
                 .padding(.horizontal, 8)
@@ -173,6 +196,15 @@ struct WeekBarChart: View {
         page = next
     }
 
+    private func reveal(_ date: Date) {
+        let calendar = Calendar.current
+        guard let index = weeks.firstIndex(where: { slice in
+            slice.contains { calendar.isDate($0.date, inSameDayAs: date) }
+        }) else { return }
+        guard resolvedPage != index else { return }
+        page = index
+    }
+
     /// You at the bottom, then friends. Each color's slice is that person's share of the day's total.
     private func shares(for day: DaySteps) -> [(steps: Int, color: Color)] {
         var people: [(steps: Int, color: Color)] = []
@@ -194,7 +226,28 @@ struct WeekBarChart: View {
     private var accessibilityText: String {
         let slice = weeks.indices.contains(resolvedPage) ? weeks[resolvedPage] : days
         let total = slice.reduce(0) { $0 + $1.steps }
-        return "\(title), \(total.formatted()) steps"
+        let day = selectedWeekday.map { ", \($0)" } ?? ""
+        return "\(title)\(day), \(total.formatted()) steps"
+    }
+}
+
+/// A soft blue halo around the selected day's bar.
+private struct GlowingBarBorder: View {
+    var cornerRadius: CGFloat
+
+    var body: some View {
+        let glow = Color(red: 0.35, green: 0.72, blue: 1)
+        ZStack {
+            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                .stroke(glow.opacity(0.7), lineWidth: 5)
+                .blur(radius: 7)
+            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                .stroke(glow, lineWidth: 2)
+                .blur(radius: 2)
+            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                .stroke(glow, lineWidth: 1)
+        }
+        .allowsHitTesting(false)
     }
 }
 

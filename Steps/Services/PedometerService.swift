@@ -8,6 +8,59 @@ struct LiveTotals: Equatable, Codable {
     var activeSeconds: TimeInterval
 }
 
+/// Health’s deduped total, plus steps this phone has taken that Health has not saved yet.
+/// Health writes steps in batches. The pedometer is what moves the number on each step.
+struct StepClock {
+    private(set) var healthSteps = 0
+    private var healthPhoneSteps = 0
+    private(set) var phoneSteps = 0
+    private(set) var hasHealth = false
+    private var base = 0
+    private var phoneAtBase = 0
+
+    var steps: Int {
+        guard hasHealth else { return phoneSteps }
+        return base + max(0, phoneSteps - phoneAtBase)
+    }
+
+    mutating func recordPhone(_ steps: Int) {
+        guard steps > phoneSteps else { return }
+        phoneSteps = steps
+    }
+
+    /// `phoneStepsInHealth` is nil when this iPhone could not be picked out of Health.
+    mutating func recordHealth(steps health: Int, phoneStepsInHealth: Int?) {
+        guard !hasHealth || health >= healthSteps else { return }
+        if hasHealth, let phoneStepsInHealth, phoneStepsInHealth < healthPhoneSteps, health == healthSteps {
+            return
+        }
+        let savedPhone: Int
+        let missing: Int
+        if let saved = phoneStepsInHealth {
+            savedPhone = max(0, saved)
+            if saved == 0 {
+                missing = max(0, phoneSteps - health)
+            } else {
+                missing = max(0, phoneSteps - saved)
+            }
+        } else {
+            savedPhone = healthPhoneSteps
+            missing = 0
+        }
+        let newBase = max(health, phoneSteps, health + missing)
+        guard !hasHealth || newBase >= steps else { return }
+        hasHealth = true
+        healthSteps = health
+        healthPhoneSteps = savedPhone
+        base = newBase
+        phoneAtBase = phoneSteps
+    }
+
+    mutating func reset() {
+        self = StepClock()
+    }
+}
+
 @MainActor
 final class PedometerService {
     private let pedometer = CMPedometer()
@@ -24,10 +77,23 @@ final class PedometerService {
     }
 
     func query(from start: Date, to end: Date) async -> LiveTotals? {
-        guard Self.isAvailable else { return nil }
+        guard Self.isAvailable, end > start else { return nil }
+        let reader = CMPedometer()
         return await withCheckedContinuation { continuation in
-            pedometer.queryPedometerData(from: start, to: end) { data, _ in
-                continuation.resume(returning: data.flatMap { Self.totals(from: $0, dayStart: start) })
+            let gate = FirstResume()
+            reader.queryPedometerData(from: start, to: end) { data, error in
+                _ = reader
+                let totals: LiveTotals?
+                if error == nil, let data {
+                    totals = Self.totals(from: data, dayStart: start)
+                } else {
+                    totals = nil
+                }
+                gate.run { continuation.resume(returning: totals) }
+            }
+            Task {
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+                gate.run { continuation.resume(returning: nil) }
             }
         }
     }
@@ -162,7 +228,7 @@ final class PedometerService {
 
     private static func totals(from data: CMPedometerData, dayStart: Date) -> LiveTotals? {
         guard data.endDate >= dayStart else { return nil }
-        if data.startDate < dayStart.addingTimeInterval(-1) { return nil }
+        if data.startDate < dayStart.addingTimeInterval(-90) { return nil }
         let cap = max(0, data.endDate.timeIntervalSince(dayStart))
         return LiveTotals(
             steps: data.numberOfSteps.intValue,
@@ -170,5 +236,19 @@ final class PedometerService {
             floors: data.floorsAscended?.intValue ?? 0,
             activeSeconds: min(data.endDate.timeIntervalSince(data.startDate), cap)
         )
+    }
+}
+
+/// Resumes a waiting call once. A slow sensor callback cannot resume it again after the timeout.
+final class FirstResume: @unchecked Sendable {
+    private let lock = NSLock()
+    private var done = false
+
+    func run(_ body: () -> Void) {
+        lock.lock()
+        let shouldRun = !done
+        if shouldRun { done = true }
+        lock.unlock()
+        if shouldRun { body() }
     }
 }

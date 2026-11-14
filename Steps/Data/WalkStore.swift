@@ -12,9 +12,13 @@ final class WalkStore {
     var usingSample = false
 
     @ObservationIgnored private let pedometer = PedometerService()
-    @ObservationIgnored private let health = HealthKitService()
-    @ObservationIgnored private var healthRefresh: Task<Void, Never>?
+    @ObservationIgnored private let health = HealthKitService.shared
     @ObservationIgnored private var liveTotals: LiveTotals?
+    @ObservationIgnored private var latestPhone: LiveTotals?
+    @ObservationIgnored private var healthSnapshot: LiveTotals?
+    @ObservationIgnored private var stepClock = StepClock()
+    @ObservationIgnored private var phonePoll: Task<Void, Never>?
+    @ObservationIgnored private var healthPoll: Task<Void, Never>?
     @ObservationIgnored private var healthTimeline: [(date: Date, steps: Double)] = []
     @ObservationIgnored private var liveDay: WalkDay?
     @ObservationIgnored private var weeklyAverage: [AverageSample] = []
@@ -27,12 +31,25 @@ final class WalkStore {
     @ObservationIgnored private var timeChangeObserver: NSObjectProtocol?
     @ObservationIgnored private var sessionDayStart = Calendar.current.startOfDay(for: Date())
     @ObservationIgnored private var lastWidgetReload = Date.distantPast
+    @ObservationIgnored private var widgetExitTask: UIBackgroundTaskIdentifier = .invalid
 
     init() {
         _ = restoreFromDisk()
         rollToTodayIfNeeded()
+        if day == nil {
+            showPublishedSteps()
+        }
         listenForDayChanges()
         scheduleMidnightRollover()
+        StepRefresh.storeRefresh = { [weak self] in
+            await self?.refreshTodayFromSensors(showLoadingIfEmpty: false, flush: true)
+        }
+        StepRefresh.publishWidget = { [weak self] in
+            self?.publishToWidget()
+        }
+        StepRefresh.pushWidgetOnExit = { [weak self] in
+            self?.pushWidgetOnExit()
+        }
     }
 
     var displayPoint: TrackPoint? {
@@ -61,19 +78,39 @@ final class WalkStore {
         scrubDate = nil
         rollToTodayIfNeeded()
         let restored = restoreFromDisk()
-        if !restored {
+        if !restored, day == nil, !showPublishedSteps() {
             loadState = .loading
             day = nil
         }
 
-        startPedometerUpdates()
-
-        await refreshTodayFromSensors(showLoadingIfEmpty: !restored)
+        startLivePolling()
+        await refreshTodayFromSensors(showLoadingIfEmpty: !restored, flush: true)
     }
 
     func becameActive() async {
         rollToTodayIfNeeded()
-        await refreshTodayFromSensors(showLoadingIfEmpty: false)
+        startLivePolling()
+        await refreshTodayFromSensors(showLoadingIfEmpty: false, flush: true)
+    }
+
+    /// Writes the on-screen count into the file the widget reads.
+    func publishToWidget() {
+        publishWidgetSnapshot()
+    }
+
+    /// Writes today’s count, asks the home screen to reload, and stays awake long enough for that reload to run.
+    func pushWidgetOnExit() {
+        publishWidgetSnapshot()
+        WidgetCenter.shared.reloadTimelines(ofKind: "StepsChart")
+        beginWidgetExitWindow()
+    }
+
+    /// Stops the foreground step poll. The widget is updated separately when the app leaves.
+    func pauseStepUpdates() {
+        phonePoll?.cancel()
+        phonePoll = nil
+        healthPoll?.cancel()
+        healthPoll = nil
     }
 
     func showSampleDay() {
@@ -101,7 +138,9 @@ final class WalkStore {
     }
 
     func applyStepSource() async {
-        await refreshTodayFromSensors(showLoadingIfEmpty: false)
+        stepClock.reset()
+        healthSnapshot = nil
+        await refreshTodayFromSensors(showLoadingIfEmpty: false, flush: true)
     }
 
     func flushToDisk() {
@@ -128,9 +167,8 @@ final class WalkStore {
 
     private func rebuildLiveDay() {
         rollToTodayIfNeeded()
-        guard loadState != .loading, !usingSample else { return }
+        guard !usingSample else { return }
         applyLiveDay()
-        flushToDisk()
     }
 
     @discardableResult
@@ -150,6 +188,9 @@ final class WalkStore {
         sessionDayStart = today
         usingSample = false
         liveTotals = nil
+        latestPhone = nil
+        healthSnapshot = nil
+        stepClock.reset()
         healthTimeline = []
         liveDay = nil
         scrubDate = nil
@@ -166,6 +207,18 @@ final class WalkStore {
         day = liveDay
         loadState = .ready
         schedulePersist()
+    }
+
+    /// The home screen already has today’s count. Show that immediately instead of a spinner.
+    private func showPublishedSteps() -> Bool {
+        guard !usingSample else { return false }
+        guard let data = WidgetSnapshot.storedData(),
+              let stored = try? JSONDecoder().decode(WidgetSnapshot.self, from: data),
+              Calendar.current.isDateInToday(stored.dayStart),
+              stored.steps > 0 else { return false }
+        liveTotals = LiveTotals(steps: stored.steps, meters: 0, floors: 0, activeSeconds: 0)
+        applyLiveDay()
+        return true
     }
 
     @discardableResult
@@ -238,13 +291,34 @@ final class WalkStore {
         publishWidgetSnapshot()
         lastWidgetReload = now
         WidgetCenter.shared.reloadAllTimelines()
+        WidgetCenter.shared.reloadTimelines(ofKind: "StepsChart")
+    }
+
+    private func beginWidgetExitWindow() {
+        guard widgetExitTask == .invalid else { return }
+        let application = UIApplication.shared
+        let ticket = WidgetExitTicket()
+        ticket.store(application.beginBackgroundTask(withName: "steps.widget") {
+            let ending = ticket.take()
+            if ending != .invalid {
+                application.endBackgroundTask(ending)
+            }
+        })
+        widgetExitTask = ticket.peek()
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            let ending = ticket.take()
+            self.widgetExitTask = .invalid
+            if ending != .invalid {
+                application.endBackgroundTask(ending)
+            }
+        }
     }
 
     /// The widgets read Health on their own, which lags the pedometer count on screen.
     /// Hand them the number the app is actually showing.
     private func publishWidgetSnapshot() {
         guard let day, !usingSample, Calendar.current.isDateInToday(day.date) else { return }
-        guard let defaults = UserDefaults(suiteName: WidgetSnapshot.suite) else { return }
         let start = Calendar.current.startOfDay(for: day.date)
         let steps = day.stats.steps
         var offsets = day.points.map { $0.date.timeIntervalSince(start) }
@@ -253,15 +327,9 @@ final class WalkStore {
             offsets.append(Date().timeIntervalSince(start))
             series.append(steps)
         }
-        let snapshot = WidgetSnapshot(
-            dayStart: start,
-            steps: steps,
-            offsets: offsets,
-            stepsSeries: series
-        )
-        guard let data = try? JSONEncoder().encode(snapshot) else { return }
-        defaults.set(data, forKey: WidgetSnapshot.key)
-        WeekSteps.rememberToday(steps)
+        let snapshotPoints = zip(offsets, series).map { (date: start.addingTimeInterval($0.0), steps: $0.1) }
+        WidgetSnapshot.saveToday(dayStart: start, steps: steps, cumulative: snapshotPoints)
+        guard let defaults = UserDefaults(suiteName: WidgetSnapshot.suite) else { return }
         if !weeklyAverage.isEmpty {
             let average = WidgetAveragePayload(
                 dayStart: start,
@@ -400,28 +468,29 @@ final class WalkStore {
             return points
         }
         let meters = max(lastPoint.cumulativeMeters, totals.meters)
-        if Date().timeIntervalSince(lastPoint.date) > 60 {
-            points.append(
-                TrackPoint(
-                    id: points.count,
-                    date: Date(),
-                    latitude: 0,
-                    longitude: 0,
-                    cumulativeSteps: totals.steps,
-                    cumulativeMeters: meters,
-                    isMoving: true
-                )
-            )
-        } else {
+        let now = Date()
+        let tail = TrackPoint(
+            id: points.count,
+            date: now,
+            latitude: 0,
+            longitude: 0,
+            cumulativeSteps: totals.steps,
+            cumulativeMeters: meters,
+            isMoving: true
+        )
+        // Slide the live tip forward instead of adding a point on every step.
+        if now.timeIntervalSince(lastPoint.date) < 20 {
             points[points.count - 1] = TrackPoint(
                 id: lastPoint.id,
-                date: lastPoint.date,
+                date: now,
                 latitude: 0,
                 longitude: 0,
                 cumulativeSteps: totals.steps,
                 cumulativeMeters: meters,
-                isMoving: lastPoint.isMoving
+                isMoving: true
             )
+        } else {
+            points.append(tail)
         }
         return points
     }
@@ -430,60 +499,177 @@ final class WalkStore {
         let start = Calendar.current.startOfDay(for: Date())
         pedometer.restartUpdates(from: start) { [weak self] totals in
             guard let self else { return }
-            self.rollToTodayIfNeeded()
-            guard Calendar.current.isDateInToday(Date()) else { return }
-            if StepSource.countsAll() {
-                self.scheduleHealthRefresh()
+            guard self.sessionDayStart == start else {
+                self.rollToTodayIfNeeded()
                 return
             }
-            guard totals.steps >= (self.liveTotals?.steps ?? 0) else { return }
-            self.liveTotals = totals
-            self.rebuildLiveDay()
+            guard !self.usingSample else { return }
+            self.adoptPhone(totals)
         }
     }
 
-    private func scheduleHealthRefresh() {
-        guard healthRefresh == nil else { return }
-        healthRefresh = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 20_000_000_000)
-            healthRefresh = nil
-            guard !Task.isCancelled, StepSource.countsAll() else { return }
-            await refreshTodayFromSensors(showLoadingIfEmpty: false)
+    /// While the app is open, read this phone every second and Health often enough to catch a watch.
+    private func startLivePolling() {
+        if phonePoll == nil {
+            phonePoll = Task { @MainActor in
+                while !Task.isCancelled {
+                    await self.pullPhone()
+                    try? await Task.sleep(nanoseconds: 1_000_000_000)
+                    guard !Task.isCancelled else { return }
+                }
+            }
+        }
+        if healthPoll == nil {
+            healthPoll = Task { @MainActor in
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 8_000_000_000)
+                    guard !Task.isCancelled else { return }
+                    guard StepSource.countsAll(), !self.usingSample else { continue }
+                    let start = Calendar.current.startOfDay(for: Date())
+                    guard self.sessionDayStart == start else { continue }
+                    await self.pullHealthBaseline(from: start)
+                }
+            }
         }
     }
 
-    private func refreshTodayFromSensors(showLoadingIfEmpty: Bool) async {
+    private func pullPhone() async {
+        guard !usingSample, PedometerService.isAvailable else { return }
+        let start = Calendar.current.startOfDay(for: Date())
+        guard sessionDayStart == start else {
+            rollToTodayIfNeeded()
+            return
+        }
+        guard let phone = await pedometer.query(from: start, to: Date()) else { return }
+        adoptPhone(phone)
+    }
+
+    private func adoptPhone(_ phone: LiveTotals) {
+        guard !usingSample else { return }
+        if let latestPhone, phone.steps <= latestPhone.steps { return }
+        latestPhone = phone
+        if StepSource.countsAll() {
+            stepClock.recordPhone(phone.steps)
+        }
+        publishSteps()
+    }
+
+    /// Health’s total already includes every device. `phoneSteps` is the part from this iPhone,
+    /// so only the pedometer’s lead over that part is added on top.
+    /// A Health query that never calls back must not hold the loading screen.
+    private func pullHealthBaseline(from start: Date) async {
+        guard StepSource.countsAll(), !usingSample, sessionDayStart == start else { return }
+        await stopWaiting(after: 2) {
+            await self.readHealthBaseline(from: start)
+        }
+    }
+
+    private func readHealthBaseline(from start: Date) async {
+        guard StepSource.countsAll(), !usingSample, sessionDayStart == start else { return }
+        _ = await health.requestReadAccess()
+        async let readingTask = health.stepReading(from: start, to: Date())
+        async let totalsTask = health.totals(from: start, to: Date())
+        async let timelineTask = health.stepTimeline(from: start, to: Date())
+        let reading = await readingTask
+        let totals = await totalsTask
+        if sessionDayStart == start, StepSource.countsAll(), let reading {
+            stepClock.recordHealth(
+                steps: max(reading.steps, totals?.steps ?? 0),
+                phoneStepsInHealth: reading.phoneSteps
+            )
+            if let totals {
+                healthSnapshot = totals
+            }
+            publishSteps()
+        }
+        let samples = await timelineTask
+        guard sessionDayStart == start, StepSource.countsAll() else { return }
+        if !samples.isEmpty {
+            healthTimeline = samples
+            publishSteps()
+        }
+    }
+
+    /// Runs the work, but stops waiting if it has not finished. The work itself keeps going.
+    private func stopWaiting(after seconds: Double, _ work: @escaping @MainActor () async -> Void) async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let gate = FirstResume()
+            Task { @MainActor in
+                await work()
+                gate.run { continuation.resume() }
+            }
+            Task {
+                try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+                gate.run { continuation.resume() }
+            }
+        }
+    }
+
+    private func publishSteps() {
+        guard !usingSample else { return }
+        guard latestPhone != nil || healthSnapshot != nil || stepClock.hasHealth else { return }
+        let steps = StepSource.countsAll() ? stepClock.steps : (latestPhone?.steps ?? 0)
+        let merged = LiveTotals(
+            steps: steps,
+            meters: max(latestPhone?.meters ?? 0, healthSnapshot?.meters ?? 0),
+            floors: max(latestPhone?.floors ?? 0, healthSnapshot?.floors ?? 0),
+            activeSeconds: max(latestPhone?.activeSeconds ?? 0, healthSnapshot?.activeSeconds ?? 0)
+        )
+        if let liveTotals, merged.steps < liveTotals.steps { return }
+        if merged == liveTotals { return }
+        liveTotals = merged
+        rebuildLiveDay()
+    }
+
+    private func phoneToday(from start: Date) async -> LiveTotals? {
+        guard PedometerService.isAvailable else { return nil }
+        return await pedometer.query(from: start, to: Date())
+    }
+
+    private func refreshTodayFromSensors(showLoadingIfEmpty: Bool, flush: Bool = false) async {
         rollToTodayIfNeeded()
         let start = Calendar.current.startOfDay(for: Date())
         loadCachedWeeklyAverage(start)
+        if flush {
+            startPedometerUpdates()
+        }
+        await stopWaiting(after: 4) {
+            if let phone = await self.phoneToday(from: start) {
+                self.adoptPhone(phone)
+            }
+        }
+        if !usingSample, loadState != .ready || day == nil {
+            applyLiveDay()
+        }
+        await stopWaiting(after: 4) {
+            await self.health.enableStepDelivery {
+                await StepRefresh.persistLatest()
+            }
+        }
 
         let countAll = StepSource.countsAll()
-        let held = liveTotals?.steps ?? 0
         if countAll {
-            _ = await health.requestReadAccess()
-            let fresh = await health.totals(from: start, to: Date())
-            let phone = fresh == nil && held == 0
-                ? await pedometer.query(from: start, to: Date())
-                : nil
-            if let next = fresh ?? phone, next.steps >= held {
-                liveTotals = next
-                let samples = await health.stepTimeline(from: start, to: Date())
-                if !samples.isEmpty {
-                    healthTimeline = samples
-                } else if held == 0, PedometerService.isAvailable {
-                    let buckets = await pedometer.stepBuckets(from: start, to: Date())
-                    if !buckets.isEmpty { healthTimeline = buckets }
-                }
-            }
+            await pullHealthBaseline(from: start)
         } else if PedometerService.isAvailable {
-            if let fresh = await pedometer.query(from: start, to: Date()), fresh.steps >= held {
-                liveTotals = fresh
-                healthTimeline = await pedometer.stepBuckets(from: start, to: Date())
+            if let phone = await pedometer.query(from: start, to: Date()) {
+                adoptPhone(phone)
+            }
+            if flush || healthTimeline.isEmpty {
+                let buckets = await pedometer.stepBuckets(from: start, to: Date())
+                if !buckets.isEmpty {
+                    healthTimeline = buckets
+                    publishSteps()
+                } else if flush {
+                    healthTimeline = []
+                    publishSteps()
+                }
             }
         }
         guard StepSource.countsAll() == countAll else { return }
         if !usingSample {
-            applyLiveDay()
+            if loadState != .ready || day == nil {
+                applyLiveDay()
+            }
         } else if showLoadingIfEmpty, day == nil {
             loadState = .empty
         }
@@ -566,6 +752,125 @@ struct WidgetSnapshot: Codable {
     var steps: Int
     var offsets: [TimeInterval]
     var stepsSeries: [Int]
+
+    /// Writes today’s count into the shared app group the widget reads.
+    /// A zero or failed read is ignored, so a saved day is not wiped.
+    static func saveToday(dayStart: Date, steps: Int, cumulative: [(date: Date, steps: Int)]) {
+        guard steps > 0 else { return }
+        if let existing = decode(storedData()),
+           Calendar.current.isDate(existing.dayStart, inSameDayAs: dayStart),
+           existing.steps > steps {
+            return
+        }
+        var offsets = cumulative.map { $0.date.timeIntervalSince(dayStart) }
+        var series = cumulative.map(\.steps)
+        if series.last != steps {
+            offsets.append(max(0, Date().timeIntervalSince(dayStart)))
+            series.append(steps)
+        }
+        if offsets.isEmpty {
+            offsets = [0, max(0, Date().timeIntervalSince(dayStart))]
+            series = [0, steps]
+        }
+        let snapshot = WidgetSnapshot(dayStart: dayStart, steps: steps, offsets: offsets, stepsSeries: series)
+        guard let data = try? JSONEncoder().encode(snapshot) else { return }
+        store(data)
+        WeekSteps.rememberToday(steps)
+    }
+
+    /// The widget keeps a stale UserDefaults cache. The file is what it reads from disk.
+    static func storedData() -> Data? {
+        if let url = fileURL, let data = try? Data(contentsOf: url), !data.isEmpty {
+            return data
+        }
+        return UserDefaults(suiteName: suite)?.data(forKey: key)
+    }
+
+    static func store(_ data: Data) {
+        if let url = fileURL {
+            try? data.write(to: url, options: .atomic)
+        }
+        let defaults = UserDefaults(suiteName: suite)
+        defaults?.set(data, forKey: key)
+        defaults?.synchronize()
+    }
+
+    private static func decode(_ data: Data?) -> WidgetSnapshot? {
+        guard let data else { return nil }
+        return try? JSONDecoder().decode(WidgetSnapshot.self, from: data)
+    }
+
+    private static var fileURL: URL? {
+        FileManager.default
+            .containerURL(forSecurityApplicationGroupIdentifier: suite)?
+            .appendingPathComponent("widget-today.json")
+    }
+}
+
+/// One background assertion. Ending it twice crashes, so only the first caller gets the identifier.
+private final class WidgetExitTicket: @unchecked Sendable {
+    private let lock = NSLock()
+    private var id: UIBackgroundTaskIdentifier = .invalid
+
+    func store(_ id: UIBackgroundTaskIdentifier) {
+        lock.lock()
+        self.id = id
+        lock.unlock()
+    }
+
+    func peek() -> UIBackgroundTaskIdentifier {
+        lock.lock()
+        let current = id
+        lock.unlock()
+        return current
+    }
+
+    func take() -> UIBackgroundTaskIdentifier {
+        lock.lock()
+        let ending = id
+        id = .invalid
+        lock.unlock()
+        return ending
+    }
+}
+
+/// Reads the latest steps and writes the shared app group. The widget loads that copy.
+@MainActor
+enum StepRefresh {
+    static var storeRefresh: (() async -> Void)?
+    static var publishWidget: (() -> Void)?
+    static var pushWidgetOnExit: (() -> Void)?
+    private static var running = false
+
+    static func persistLatest() async {
+        guard !running else { return }
+        running = true
+        defer { running = false }
+        if let storeRefresh {
+            await storeRefresh()
+            return
+        }
+        await persistReadingSensors()
+    }
+
+    private static func persistReadingSensors() async {
+        let start = Calendar.current.startOfDay(for: Date())
+        let now = Date()
+        let phone = await PedometerService().query(from: start, to: now)?.steps ?? 0
+        var steps = phone
+        var cumulative: [(date: Date, steps: Int)] = []
+        if StepSource.countsAll(), let totals = await HealthKitService.shared.totals(from: start, to: now) {
+            steps = max(steps, totals.steps)
+            var running = 0.0
+            for bucket in await HealthKitService.shared.stepTimeline(from: start, to: now) {
+                running += bucket.steps
+                cumulative.append((bucket.date, Int(running.rounded())))
+            }
+        }
+        guard steps > 0 else { return }
+        WidgetSnapshot.saveToday(dayStart: start, steps: steps, cumulative: cumulative)
+        WidgetCenter.shared.reloadAllTimelines()
+    }
 }
 
 private struct WidgetAveragePayload: Codable {

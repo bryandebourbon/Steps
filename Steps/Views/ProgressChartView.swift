@@ -18,21 +18,33 @@ struct ProgressChartView: View {
     var onChange: (Date) -> Void
     var onEnd: () -> Void
     var onNudge: (String) async -> Bool = { _ in false }
+    var onHoldYou: () -> Void = {}
 
     @State private var lastTickIndex: Int?
     @State private var haptics = ChartHapticPlayer()
     @State private var banner: TenKBannerPlacement?
     @State private var selectedPerson: String?
+    @State private var selectionDismiss: Task<Void, Never>?
     @State private var nudgeLabel = "Push and hold to nudge"
     @State private var nudgeBusy = false
     @AppStorage("steps.chart.portraitDiameter") private var portraitDiameter = 40
+    @AppStorage("steps.chart.lineWidth") private var lineWidth = 5.0
+    @AppStorage("steps.chart.dashThickness") private var dashThickness = 2.0
+    @AppStorage("steps.chart.photoBorder") private var photoBorder = 2.0
 
     private let youID = "you"
     private static let minPortrait = 24
     private static let maxPortrait = 80
     private static let portraitStep = 4
+    private static let minLineWidth = 2.0
+    private static let maxLineWidth = 10.0
+    private static let minDash = 1.0
+    private static let maxDash = 8.0
+    private static let minPhotoBorder = 1.0
+    private static let maxPhotoBorder = 8.0
 
     private var portraitSize: CGFloat { CGFloat(portraitDiameter) }
+    private var plotLineWidth: CGFloat { CGFloat(lineWidth) }
 
     private var focus: TrackPoint? {
         if let scrubDate {
@@ -64,23 +76,35 @@ struct ProgressChartView: View {
             FlowRow(spacing: 12, lineSpacing: 6) {
                 HStack(spacing: 8) {
                     Image(systemName: comparison.isBehind ? "arrow.down.circle.fill" : "arrow.up.circle.fill")
+                        .font(.system(size: 16, weight: .bold))
                     Text(comparison.text)
-                        .font(.system(size: 15, weight: .semibold))
+                        .font(.system(size: 16, weight: .bold))
                         .lineLimit(1)
                 }
                 .foregroundStyle(comparison.isBehind ? Palette.behind : Palette.ahead)
 
                 ForEach(friends) { friend in
-                    HStack(alignment: .firstTextBaseline, spacing: 5) {
-                        Circle()
-                            .fill(Palette.friendColor(friend.colorIndex))
-                            .frame(width: 7, height: 7)
-                            .alignmentGuide(.firstTextBaseline) { $0.height * 0.8 }
+                    let selected = selectedPerson == friend.id
+                    HStack(alignment: .firstTextBaseline, spacing: selected ? 0 : 5) {
+                        if !selected {
+                            Circle()
+                                .fill(Palette.friendColor(friend.colorIndex))
+                                .frame(width: 7, height: 7)
+                                .alignmentGuide(.firstTextBaseline) { $0.height * 0.8 }
+                        }
                         Text("\(shortName(friend.name)) \(Formatters.steps(friend.steps))")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(Palette.friendColor(friend.colorIndex))
+                            .font(.system(size: 16, weight: .bold))
+                            .foregroundStyle(selected ? Color.black : Palette.friendColor(friend.colorIndex))
                             .lineLimit(1)
+                            .padding(.horizontal, selected ? 8 : 0)
+                            .padding(.vertical, selected ? 2 : 0)
+                            .background {
+                                if selected {
+                                    Capsule().fill(Palette.friendColor(friend.colorIndex))
+                                }
+                            }
                     }
+                    .animation(.spring(response: 0.32, dampingFraction: 0.78), value: selected)
                 }
             }
 
@@ -121,7 +145,7 @@ struct ProgressChartView: View {
                     )
                     .foregroundStyle(by: .value("Series", "Friend-\(friend.colorIndex)"))
                     .interpolationMethod(.stepEnd)
-                    .lineStyle(StrokeStyle(lineWidth: 2.5, lineCap: .round, lineJoin: .round))
+                    .lineStyle(StrokeStyle(lineWidth: plotLineWidth, lineCap: .round, lineJoin: .round))
                 }
             }
 
@@ -133,18 +157,7 @@ struct ProgressChartView: View {
                 )
                 .foregroundStyle(by: .value("Series", "Average"))
                 .interpolationMethod(.catmullRom)
-                .lineStyle(StrokeStyle(lineWidth: 2))
-            }
-
-            ForEach(day.points) { point in
-                LineMark(
-                    x: .value("Time", point.date),
-                    y: .value("Steps", point.cumulativeSteps),
-                    series: .value("Series", "Today")
-                )
-                .foregroundStyle(by: .value("Series", "Today"))
-                .interpolationMethod(.stepEnd)
-                .lineStyle(StrokeStyle(lineWidth: 3, lineCap: .round, lineJoin: .round))
+                .lineStyle(StrokeStyle(lineWidth: plotLineWidth, lineCap: .round, lineJoin: .round))
             }
 
             if let focus {
@@ -234,7 +247,8 @@ struct ProgressChartView: View {
                 onEnd: {
                     lastTickIndex = nil
                     onEnd()
-                }
+                },
+                onTap: clearSelection
                     )
                     if let plotAnchor = proxy.plotFrame {
                         personMarks(proxy: proxy, plot: geo[plotAnchor])
@@ -246,6 +260,9 @@ struct ProgressChartView: View {
         }
         .onAppear {
             portraitDiameter = min(max(portraitDiameter, Self.minPortrait), Self.maxPortrait)
+            lineWidth = min(max(lineWidth, Self.minLineWidth), Self.maxLineWidth)
+            dashThickness = min(max(dashThickness, Self.minDash), Self.maxDash)
+            photoBorder = min(max(photoBorder, Self.minPhotoBorder), Self.maxPhotoBorder)
             haptics.start()
         }
     }
@@ -260,6 +277,15 @@ struct ProgressChartView: View {
                 let y = plot.minY + plotPoint.y
                 let color = Palette.friendColor(friend.colorIndex)
                 let selected = selectedPerson == friend.id
+                if selected {
+                    stepLine(
+                        samples: friend.samples.map { (date: $0.date, steps: $0.steps) },
+                        color: color,
+                        proxy: proxy,
+                        plot: plot
+                    )
+                    .zIndex(4)
+                }
                 if let photo = portraits[friend.id] {
                     let placed = PlotPortraitRow.placement(diameter: portraitSize)
                     selectableMark(
@@ -269,7 +295,13 @@ struct ProgressChartView: View {
                         color: color,
                         selected: selected,
                         canNudge: true,
-                        x: placed.onRight ? x + placed.width / 2 : x - placed.width / 2,
+                        x: PlotPortraitRow.centerX(
+                            pointX: x,
+                            diameter: portraitSize,
+                            dayEnd: plot.maxX,
+                            borderWidth: photoBorder,
+                            selected: selected
+                        ),
                         y: y,
                         accessoryOffset: placed.onRight ? PlotPortraitRow.circleShift : -PlotPortraitRow.circleShift,
                         stepsLift: PlotPortraitRow.stepsLift(diameter: portraitSize),
@@ -280,12 +312,13 @@ struct ProgressChartView: View {
                             image: photo,
                             color: color,
                             diameter: portraitSize,
+                            borderWidth: photoBorder,
+                            dashThickness: dashThickness,
                             onRight: placed.onRight,
                             selected: selected
                         )
                     }
                     .animation(.spring(response: 0.28, dampingFraction: 0.82), value: portraitDiameter)
-                    .zIndex(2)
                 } else {
                     let placed = FriendPlotLabel.placement(name: friend.name, fontSize: 12, x: x, plot: plot)
                     selectableMark(
@@ -302,12 +335,15 @@ struct ProgressChartView: View {
                             name: friend.name,
                             color: color,
                             onRight: placed.onRight,
-                            width: placed.width
+                            width: placed.width,
+                            dashThickness: dashThickness
                         )
                     }
                 }
             }
         }
+        yourLine(proxy: proxy, plot: plot)
+            .zIndex(3)
         if let point = day.points.last,
            let plotPoint = proxy.position(for: (x: point.date, y: point.cumulativeSteps)) {
             let x = plot.minX + plotPoint.x
@@ -323,23 +359,31 @@ struct ProgressChartView: View {
                     color: .white,
                     selected: selected,
                     canNudge: false,
-                    x: placed.onRight ? x + placed.width / 2 : x - placed.width / 2,
+                    x: PlotPortraitRow.centerX(
+                        pointX: x,
+                        diameter: portraitSize,
+                        dayEnd: plot.maxX,
+                        borderWidth: photoBorder,
+                        selected: selected
+                    ),
                     y: y,
                     accessoryOffset: placed.onRight ? PlotPortraitRow.circleShift : -PlotPortraitRow.circleShift,
                     stepsLift: PlotPortraitRow.stepsLift(diameter: portraitSize),
                     nudgeDrop: PlotPortraitRow.nudgeDrop(diameter: portraitSize),
-                    scalesSelection: false
+                    scalesSelection: false,
+                    onAccount: onHoldYou
                 ) {
                     PlotPortraitRow(
                         image: userPhoto,
                         color: .white,
                         diameter: portraitSize,
+                        borderWidth: photoBorder,
+                        dashThickness: dashThickness,
                         onRight: placed.onRight,
                         selected: selected
                     )
                 }
                 .animation(.spring(response: 0.28, dampingFraction: 0.82), value: portraitDiameter)
-                .zIndex(2)
             } else if !userName.isEmpty {
                 let placed = FriendPlotLabel.placement(name: userName, fontSize: 12, x: x, plot: plot)
                 selectableMark(
@@ -350,13 +394,15 @@ struct ProgressChartView: View {
                     selected: selected,
                     canNudge: false,
                     x: placed.onRight ? x + placed.width / 2 : x - placed.width / 2,
-                    y: y
+                    y: y,
+                    onAccount: onHoldYou
                 ) {
                     FriendPlotLabel(
                         name: userName,
                         color: .white,
                         onRight: placed.onRight,
                         width: placed.width,
+                        dashThickness: dashThickness,
                         shadowed: true
                     )
                 }
@@ -377,6 +423,7 @@ struct ProgressChartView: View {
         stepsLift: CGFloat = 38,
         nudgeDrop: CGFloat = 46,
         scalesSelection: Bool = true,
+        onAccount: (() -> Void)? = nil,
         @ViewBuilder mark: @escaping () -> Mark
     ) -> some View {
         SelectablePlotMark(
@@ -390,6 +437,7 @@ struct ProgressChartView: View {
             stepsLift: stepsLift,
             nudgeDrop: nudgeDrop,
             scalesSelection: scalesSelection,
+            onAccount: onAccount,
             onSelect: { toggleSelection(id) },
             onHold: {
                 if selectedPerson != id {
@@ -398,20 +446,86 @@ struct ProgressChartView: View {
                     nudgeBusy = false
                 }
                 sendNudge(to: id)
+                scheduleSelectionDismiss()
             },
             mark: mark
         )
         .position(x: x, y: y)
-        .zIndex(selected ? 8 : (id == youID ? 2 : 1))
+        .zIndex(id == youID ? 3 : (selected ? 5 : 1))
+    }
+
+    /// Your step line sits with your photo, above every friend until one of them is selected.
+    private func yourLine(proxy: ChartProxy, plot: CGRect) -> some View {
+        stepLine(
+            samples: day.points.map { (date: $0.date, steps: $0.cumulativeSteps) },
+            color: Palette.actual,
+            proxy: proxy,
+            plot: plot
+        )
+    }
+
+    /// A step line in the overlay, so a selected person can paint over the other lines and photos.
+    private func stepLine(
+        samples: [(date: Date, steps: Int)],
+        color: Color,
+        proxy: ChartProxy,
+        plot: CGRect
+    ) -> some View {
+        let ordered = samples.sorted { $0.date < $1.date }
+        var points: [CGPoint] = []
+        if let first = ordered.first,
+           let origin = proxy.position(for: (x: first.date, y: first.steps)) {
+            var cursor = CGPoint(x: plot.minX + origin.x, y: plot.minY + origin.y)
+            points.append(cursor)
+            for sample in ordered.dropFirst() {
+                guard let spot = proxy.position(for: (x: sample.date, y: sample.steps)) else { continue }
+                let next = CGPoint(x: plot.minX + spot.x, y: plot.minY + spot.y)
+                points.append(CGPoint(x: next.x, y: cursor.y))
+                points.append(next)
+                cursor = next
+            }
+        }
+        let width = plotLineWidth
+        return Canvas { context, _ in
+            guard let start = points.first else { return }
+            var path = Path()
+            path.move(to: start)
+            for point in points.dropFirst() {
+                path.addLine(to: point)
+            }
+            context.stroke(
+                path,
+                with: .color(color),
+                style: StrokeStyle(lineWidth: width, lineCap: .round, lineJoin: .round)
+            )
+        }
+        .allowsHitTesting(false)
     }
 
     private func toggleSelection(_ id: String) {
         if selectedPerson == id {
-            selectedPerson = nil
+            clearSelection()
         } else {
             selectedPerson = id
             nudgeLabel = "Push and hold to nudge"
             nudgeBusy = false
+            scheduleSelectionDismiss()
+        }
+    }
+
+    private func clearSelection() {
+        selectionDismiss?.cancel()
+        selectionDismiss = nil
+        selectedPerson = nil
+    }
+
+    private func scheduleSelectionDismiss() {
+        selectionDismiss?.cancel()
+        guard selectedPerson != nil else { return }
+        selectionDismiss = Task {
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            guard !Task.isCancelled else { return }
+            selectedPerson = nil
         }
     }
 
@@ -424,6 +538,7 @@ struct ProgressChartView: View {
             guard selectedPerson == id else { return }
             nudgeBusy = false
             nudgeLabel = ok ? "Sent" : "Try again"
+            scheduleSelectionDismiss()
         }
     }
 
@@ -496,13 +611,90 @@ struct PortraitSizeControl: View {
     private static let portraitStep = 4
 
     var body: some View {
+        AdjusterCapsule(
+            value: "\(portraitDiameter)",
+            decreaseLabel: "Smaller photos",
+            increaseLabel: "Larger photos",
+            canDecrease: portraitDiameter > Self.minPortrait,
+            canIncrease: portraitDiameter < Self.maxPortrait,
+            decrease: { portraitDiameter = max(Self.minPortrait, portraitDiameter - Self.portraitStep) },
+            increase: { portraitDiameter = min(Self.maxPortrait, portraitDiameter + Self.portraitStep) }
+        )
+    }
+}
+
+struct LineWidthControl: View {
+    @AppStorage("steps.chart.lineWidth") private var lineWidth = 5.0
+    private static let minWidth = 2.0
+    private static let maxWidth = 10.0
+
+    var body: some View {
+        AdjusterCapsule(
+            value: "\(Int(lineWidth.rounded()))",
+            decreaseLabel: "Thinner lines",
+            increaseLabel: "Thicker lines",
+            canDecrease: lineWidth > Self.minWidth,
+            canIncrease: lineWidth < Self.maxWidth,
+            decrease: { lineWidth = max(Self.minWidth, lineWidth - 1) },
+            increase: { lineWidth = min(Self.maxWidth, lineWidth + 1) }
+        )
+    }
+}
+
+struct DashThicknessControl: View {
+    @AppStorage("steps.chart.dashThickness") private var dashThickness = 2.0
+    private static let minWidth = 1.0
+    private static let maxWidth = 8.0
+
+    var body: some View {
+        AdjusterCapsule(
+            value: "\(Int(dashThickness.rounded()))",
+            decreaseLabel: "Thinner dash",
+            increaseLabel: "Thicker dash",
+            canDecrease: dashThickness > Self.minWidth,
+            canIncrease: dashThickness < Self.maxWidth,
+            decrease: { dashThickness = max(Self.minWidth, dashThickness - 1) },
+            increase: { dashThickness = min(Self.maxWidth, dashThickness + 1) }
+        )
+    }
+}
+
+struct PhotoBorderControl: View {
+    @AppStorage("steps.chart.photoBorder") private var photoBorder = 2.0
+    private static let minWidth = 1.0
+    private static let maxWidth = 8.0
+
+    var body: some View {
+        AdjusterCapsule(
+            value: "\(Int(photoBorder.rounded()))",
+            decreaseLabel: "Thinner photo border",
+            increaseLabel: "Thicker photo border",
+            canDecrease: photoBorder > Self.minWidth,
+            canIncrease: photoBorder < Self.maxWidth,
+            decrease: { photoBorder = max(Self.minWidth, photoBorder - 1) },
+            increase: { photoBorder = min(Self.maxWidth, photoBorder + 1) }
+        )
+    }
+}
+
+private struct AdjusterCapsule: View {
+    var value: String
+    var decreaseLabel: String
+    var increaseLabel: String
+    var canDecrease: Bool
+    var canIncrease: Bool
+    var decrease: () -> Void
+    var increase: () -> Void
+
+    var body: some View {
         HStack(spacing: 0) {
-            button(systemName: "minus", label: "Smaller photos", enabled: portraitDiameter > Self.minPortrait) {
-                portraitDiameter = max(Self.minPortrait, portraitDiameter - Self.portraitStep)
-            }
-            button(systemName: "plus", label: "Larger photos", enabled: portraitDiameter < Self.maxPortrait) {
-                portraitDiameter = min(Self.maxPortrait, portraitDiameter + Self.portraitStep)
-            }
+            button(systemName: "minus", label: decreaseLabel, enabled: canDecrease, action: decrease)
+            Text(value)
+                .font(.system(size: 15, weight: .semibold, design: .rounded))
+                .foregroundStyle(.white)
+                .frame(minWidth: 28)
+                .accessibilityLabel(value)
+            button(systemName: "plus", label: increaseLabel, enabled: canIncrease, action: increase)
         }
         .padding(2)
         .background(Color.black.opacity(0.82), in: Capsule())
@@ -711,23 +903,27 @@ private struct SelectablePlotMark<Mark: View>: View {
     var stepsLift: CGFloat = 38
     var nudgeDrop: CGFloat = 46
     var scalesSelection: Bool = true
+    var onAccount: (() -> Void)? = nil
     var onSelect: () -> Void
     var onHold: () -> Void
     @ViewBuilder var mark: () -> Mark
 
     var body: some View {
-        ZStack {
-            mark()
-                .scaleEffect(selected && scalesSelection ? 1.5 : 1)
-            if selected {
-                Text(Formatters.steps(steps))
-                    .font(.system(size: 13, weight: .bold))
-                    .foregroundStyle(color)
-                    .shadow(color: .black.opacity(0.9), radius: 3, y: 1)
-                    .fixedSize()
-                    .offset(x: accessoryOffset, y: -stepsLift)
-                    .allowsHitTesting(false)
-                if let nudgeTitle {
+        mark()
+            .scaleEffect(selected && scalesSelection ? 1.5 : 1)
+            .padding(6)
+            .contentShape(Rectangle())
+            .onTapGesture(perform: onSelect)
+            .onLongPressGesture(minimumDuration: 0.45) {
+                if let onAccount {
+                    onAccount()
+                    return
+                }
+                guard nudgeTitle != nil, !nudgeDisabled else { return }
+                onHold()
+            }
+            .overlay {
+                if selected, let nudgeTitle {
                     Text(nudgeTitle)
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(.black)
@@ -741,29 +937,23 @@ private struct SelectablePlotMark<Mark: View>: View {
                         .accessibilityHidden(true)
                 }
             }
-        }
-        .frame(minWidth: 88, minHeight: selected ? max(140, stepsLift + abs(nudgeDrop) + 28) : 52)
-        .contentShape(Rectangle())
-        .onTapGesture(perform: onSelect)
-        .onLongPressGesture(minimumDuration: 0.45) {
-            guard nudgeTitle != nil, !nudgeDisabled else { return }
-            onHold()
-        }
-        .accessibilityAddTraits(.isButton)
-        .accessibilityLabel(selected ? "\(name), \(Formatters.steps(steps)) steps" : "Select \(name)")
-        .accessibilityHint(nudgeTitle == nil ? "" : "Push and hold to nudge")
-        .modifier(NudgeAccess(enabled: nudgeTitle != nil && !nudgeDisabled, action: onHold))
-        .animation(.spring(response: 0.32, dampingFraction: 0.78), value: selected)
+            .accessibilityAddTraits(.isButton)
+            .accessibilityLabel(selected ? "\(name), \(Formatters.steps(steps)) steps" : "Select \(name)")
+            .accessibilityHint(onAccount != nil ? "Press and hold to open your account" : (nudgeTitle == nil ? "" : "Push and hold to nudge"))
+            .modifier(NudgeAccess(enabled: nudgeTitle != nil && !nudgeDisabled, action: onHold))
+            .modifier(NudgeAccess(enabled: onAccount != nil, name: "Account", action: { onAccount?() }))
+            .animation(.spring(response: 0.32, dampingFraction: 0.78), value: selected)
     }
 }
 
 private struct NudgeAccess: ViewModifier {
     var enabled: Bool
+    var name: String = "Nudge"
     var action: () -> Void
 
     func body(content: Content) -> some View {
         if enabled {
-            content.accessibilityAction(named: Text("Nudge"), action)
+            content.accessibilityAction(named: Text(name), action)
         } else {
             content
         }
@@ -774,6 +964,7 @@ private struct PlotPortrait: View {
     var image: UIImage
     var color: Color
     var diameter: CGFloat
+    var borderWidth: CGFloat
 
     var body: some View {
         Image(uiImage: image)
@@ -781,7 +972,7 @@ private struct PlotPortrait: View {
             .scaledToFill()
             .frame(width: diameter, height: diameter)
             .clipShape(Circle())
-            .overlay(Circle().stroke(color, lineWidth: 2))
+            .overlay(Circle().stroke(color, lineWidth: borderWidth))
             .shadow(color: .black.opacity(0.55), radius: 2, y: 1)
     }
 }
@@ -796,6 +987,8 @@ private struct PlotPortraitRow: View {
     var image: UIImage
     var color: Color
     var diameter: CGFloat
+    var borderWidth: CGFloat
+    var dashThickness: CGFloat
     var onRight: Bool
     var selected: Bool
 
@@ -812,14 +1005,14 @@ private struct PlotPortraitRow: View {
     }
 
     private var portrait: some View {
-        PlotPortrait(image: image, color: color, diameter: diameter)
+        PlotPortrait(image: image, color: color, diameter: diameter, borderWidth: borderWidth)
             .scaleEffect(selected ? 1.5 : 1)
     }
 
     private var dash: some View {
         Capsule()
             .fill(color)
-            .frame(width: Self.dashLength, height: 2)
+            .frame(width: Self.dashLength, height: dashThickness)
     }
 
     static func rowWidth(diameter: CGFloat) -> CGFloat { dashLength + gap + diameter }
@@ -838,9 +1031,29 @@ private struct PlotPortraitRow: View {
     private static let nudgeHeight: CGFloat = 24
     private static let numberHeight: CGFloat = 16
 
-    /// Photos stay to the right of the point, even when that lays them over the step axis.
+    /// Photos stay to the right of the point until that would pass the end of the day.
     static func placement(diameter: CGFloat) -> (onRight: Bool, width: CGFloat) {
         (true, rowWidth(diameter: diameter))
+    }
+
+    /// The circle's right edge stops at the end of the day, so a late point never draws the photo off screen.
+    static func centerX(
+        pointX: CGFloat,
+        diameter: CGFloat,
+        dayEnd: CGFloat,
+        borderWidth: Double,
+        selected: Bool
+    ) -> CGFloat {
+        let width = rowWidth(diameter: diameter)
+        let scale: CGFloat = selected ? 1.5 : 1
+        let border = CGFloat(borderWidth)
+        var center = pointX + width / 2
+        let portraitCenter = -width / 2 + dashLength + gap + diameter / 2
+        let visualRight = center + portraitCenter + (diameter * scale) / 2 + (border * scale) / 2
+        if visualRight > dayEnd {
+            center -= visualRight - dayEnd
+        }
+        return center
     }
 }
 
@@ -850,6 +1063,7 @@ private struct FriendPlotLabel: View {
     var onRight: Bool
     var width: CGFloat
     var fontSize: CGFloat = 12
+    var dashThickness: CGFloat = 2
     var shadowed: Bool = false
 
     var body: some View {
@@ -870,7 +1084,7 @@ private struct FriendPlotLabel: View {
     private var dash: some View {
         Capsule()
             .fill(color)
-            .frame(width: 12, height: 2)
+            .frame(width: 12, height: dashThickness)
     }
 
     private var nameText: some View {
@@ -914,9 +1128,10 @@ private struct ScrubSurface: UIViewRepresentable {
     var onPress: (CGFloat) -> Void
     var onMove: (CGFloat) -> Bool
     var onEnd: () -> Void
+    var onTap: () -> Void
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(haptics: haptics, onPress: onPress, onMove: onMove, onEnd: onEnd)
+        Coordinator(haptics: haptics, onPress: onPress, onMove: onMove, onEnd: onEnd, onTap: onTap)
     }
 
     func makeUIView(context: Context) -> UIView {
@@ -931,7 +1146,15 @@ private struct ScrubSurface: UIViewRepresentable {
         press.allowableMovement = 18
         press.cancelsTouchesInView = false
         press.delegate = context.coordinator
+        let tap = UITapGestureRecognizer(
+            target: context.coordinator,
+            action: #selector(Coordinator.handleTap(_:))
+        )
+        tap.cancelsTouchesInView = false
+        tap.delegate = context.coordinator
+        tap.require(toFail: press)
         view.addGestureRecognizer(press)
+        view.addGestureRecognizer(tap)
         context.coordinator.haptics.start()
         return view
     }
@@ -941,6 +1164,7 @@ private struct ScrubSurface: UIViewRepresentable {
         context.coordinator.onPress = onPress
         context.coordinator.onMove = onMove
         context.coordinator.onEnd = onEnd
+        context.coordinator.onTap = onTap
     }
 
     final class Coordinator: NSObject, UIGestureRecognizerDelegate {
@@ -948,6 +1172,7 @@ private struct ScrubSurface: UIViewRepresentable {
         var onPress: (CGFloat) -> Void
         var onMove: (CGFloat) -> Bool
         var onEnd: () -> Void
+        var onTap: () -> Void
         private let impact = UIImpactFeedbackGenerator(style: .heavy)
         private let selection = UISelectionFeedbackGenerator()
         private var armed = false
@@ -956,12 +1181,14 @@ private struct ScrubSurface: UIViewRepresentable {
             haptics: ChartHapticPlayer,
             onPress: @escaping (CGFloat) -> Void,
             onMove: @escaping (CGFloat) -> Bool,
-            onEnd: @escaping () -> Void
+            onEnd: @escaping () -> Void,
+            onTap: @escaping () -> Void
         ) {
             self.haptics = haptics
             self.onPress = onPress
             self.onMove = onMove
             self.onEnd = onEnd
+            self.onTap = onTap
             super.init()
             impact.prepare()
             selection.prepare()
@@ -1002,6 +1229,11 @@ private struct ScrubSurface: UIViewRepresentable {
             default:
                 break
             }
+        }
+
+        @objc func handleTap(_ gesture: UITapGestureRecognizer) {
+            guard gesture.state == .ended else { return }
+            onTap()
         }
     }
 }
