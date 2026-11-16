@@ -77,11 +77,12 @@ enum WeekSteps {
 
     /// Today’s count, kept with the saved week so the widget can draw without asking Health again.
     static func rememberToday(_ steps: Int) {
-        guard steps > 0 else { return }
+        guard steps > 0, StepGoal.possible(steps) else { return }
         let today = Calendar.current.startOfDay(for: Date())
         var stored = WeekTotalsCache.load()
         let key = dayKey(today)
-        guard steps > (stored[key] ?? 0) else { return }
+        let held = stored[key] ?? 0
+        if StepGoal.possible(held), steps <= held { return }
         stored[key] = steps
         WeekTotalsCache.save(stored, today: today)
     }
@@ -122,9 +123,12 @@ enum WeekSteps {
             }
         }
         stored = WeekTotalsCache.merge(stored, fresh: fresh)
-        if let todaySteps, todaySteps > 0 {
+        if let todaySteps, todaySteps > 0, StepGoal.possible(todaySteps) {
             let key = dayKey(today)
-            stored[key] = max(stored[key] ?? 0, todaySteps)
+            let held = stored[key] ?? 0
+            if !StepGoal.possible(held) || todaySteps > held {
+                stored[key] = todaySteps
+            }
         }
         WeekTotalsCache.save(stored, today: today)
         return days(ending: today, totals: WeekTotalsCache.dates(stored), length: span)
@@ -237,8 +241,8 @@ private enum WeekTotalsCache {
     static func save(_ days: [String: Int], today: Date) {
         let calendar = Calendar.current
         let cutoff = calendar.date(byAdding: .day, value: -40, to: calendar.startOfDay(for: today)) ?? today
-        let kept = days.filter { key, _ in
-            guard let date = WeekSteps.date(from: key) else { return false }
+        let kept = days.filter { key, steps in
+            guard StepGoal.possible(steps), let date = WeekSteps.date(from: key) else { return false }
             return date >= cutoff
         }
         guard let data = try? JSONEncoder().encode(kept),
@@ -274,9 +278,12 @@ private enum WeekTotalsCache {
         var result = stored
         let calendar = Calendar.current
         for (date, steps) in fresh {
+            guard StepGoal.possible(steps) else { continue }
             let key = WeekSteps.dayKey(calendar.startOfDay(for: date))
             let held = result[key]
-            if steps > (held ?? -1) {
+            if let held, !StepGoal.possible(held) {
+                result[key] = steps
+            } else if steps > (held ?? -1) {
                 result[key] = steps
             } else if held == nil {
                 result[key] = steps

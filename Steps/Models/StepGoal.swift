@@ -5,6 +5,13 @@ enum StepGoal {
     static let key = "steps.goal"
     static let suite = "group.com.bryandebourbon.steps"
     static let fallback = 20_000
+    /// More than this in one day is not a walk. It must not be shown, saved, or used to scale a chart.
+    static let maxInOneDay = 200_000
+
+    /// Zero through the one-day cap. Anything higher is a bad read, for you or for a friend.
+    static func possible(_ steps: Int) -> Bool {
+        steps >= 0 && steps <= maxInOneDay
+    }
 
     static func load() -> Int {
         let defaults = UserDefaults(suiteName: suite) ?? .standard

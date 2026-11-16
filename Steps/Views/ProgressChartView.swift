@@ -43,6 +43,23 @@ struct ProgressChartView: View {
     private static let minPhotoBorder = 1.0
     private static let maxPhotoBorder = 8.0
 
+    private var shownFriends: [FriendCurve] {
+        friends.map { friend in
+            var copy = friend
+        let capped = friend.samples.filter { $0.steps <= StepGoal.maxInOneDay }
+        copy.samples = drawableSamples(capped)
+        return copy
+        }
+    }
+
+    /// A curve that is zero until one jump draws as a vertical line. Keep the total, drop the spike.
+    private func drawableSamples(_ samples: [FriendSample]) -> [FriendSample] {
+        guard let last = samples.last, last.steps > 0 else { return [] }
+        let earlier = samples.dropLast().map(\.steps).max() ?? 0
+        guard earlier > last.steps / 10 else { return [last] }
+        return samples
+    }
+
     private var portraitSize: CGFloat { CGFloat(portraitDiameter) }
     private var plotLineWidth: CGFloat { CGFloat(lineWidth) }
 
@@ -51,6 +68,27 @@ struct ProgressChartView: View {
             return day.point(nearestTo: scrubDate)
         }
         return day.points.last
+    }
+
+    /// One reading per moment. A second sample at the same time, holding the day's total, was left off the line and the photo sat above it.
+    private var yourSamples: [(date: Date, steps: Int)] {
+        let sorted = day.points
+            .map { (date: $0.date, steps: $0.cumulativeSteps) }
+            .filter { StepGoal.possible($0.steps) }
+            .sorted { $0.date < $1.date }
+        var collapsed: [(date: Date, steps: Int)] = []
+        for sample in sorted {
+            if let last = collapsed.last, abs(sample.date.timeIntervalSince(last.date)) < 1 {
+                collapsed[collapsed.count - 1].steps = max(last.steps, sample.steps)
+            } else {
+                collapsed.append(sample)
+            }
+        }
+        if var last = collapsed.last, last.steps < day.stats.steps, StepGoal.possible(day.stats.steps) {
+            last.steps = day.stats.steps
+            collapsed[collapsed.count - 1] = last
+        }
+        return collapsed
     }
 
     private var averageAtFocus: Int {
@@ -66,7 +104,10 @@ struct ProgressChartView: View {
 
     private var comparison: (text: String, isBehind: Bool) {
         Formatters.percentVsAverage(
-            actual: focus?.cumulativeSteps ?? day.stats.steps,
+            actual: {
+                let steps = focus?.cumulativeSteps ?? day.stats.steps
+                return StepGoal.possible(steps) ? steps : 0
+            }(),
             average: averageAtFocus
         )
     }
@@ -83,7 +124,7 @@ struct ProgressChartView: View {
                 }
                 .foregroundStyle(comparison.isBehind ? Palette.behind : Palette.ahead)
 
-                ForEach(friends) { friend in
+                ForEach(shownFriends) { friend in
                     let selected = selectedPerson == friend.id
                     HStack(alignment: .firstTextBaseline, spacing: selected ? 0 : 5) {
                         if !selected {
@@ -136,7 +177,7 @@ struct ProgressChartView: View {
 
     private var chart: some View {
         Chart {
-            ForEach(friends) { friend in
+            ForEach(shownFriends) { friend in
                 ForEach(friend.samples) { sample in
                     LineMark(
                         x: .value("Time", sample.date),
@@ -161,13 +202,15 @@ struct ProgressChartView: View {
             }
 
             if let focus {
-                RuleMark(x: .value("Scrub", focus.date))
+                let markDate = scrubDate == nil ? (yourSamples.last?.date ?? focus.date) : focus.date
+                let markSteps = scrubDate == nil ? (yourSamples.last?.steps ?? focus.cumulativeSteps) : focus.cumulativeSteps
+                RuleMark(x: .value("Scrub", markDate))
                     .foregroundStyle(Color.white.opacity(0.55))
                     .lineStyle(StrokeStyle(lineWidth: 1))
 
                 PointMark(
-                    x: .value("Time", focus.date),
-                    y: .value("Steps", focus.cumulativeSteps)
+                    x: .value("Time", markDate),
+                    y: .value("Steps", markSteps)
                 )
                 .foregroundStyle(Palette.actual)
                 .symbolSize(48)
@@ -221,7 +264,7 @@ struct ProgressChartView: View {
         }
         .chartOverlay { proxy in
             GeometryReader { geo in
-                ZStack {
+                ZStack(alignment: .topLeading) {
                     if celebrating, let point = tenKPlotPoint(proxy: proxy, geo: geo) {
                         TenKMarker()
                             .position(point)
@@ -251,7 +294,7 @@ struct ProgressChartView: View {
                 onTap: clearSelection
                     )
                     if let plotAnchor = proxy.plotFrame {
-                        personMarks(proxy: proxy, plot: geo[plotAnchor])
+                        personMarks(proxy: proxy, plot: geo[plotAnchor], canvas: geo.size)
                     }
                 }
                 .preference(key: TenKOriginKey.self, value: tenKOrigin(proxy: proxy, geo: geo))
@@ -268,9 +311,62 @@ struct ProgressChartView: View {
     }
 
 
+    private func personMarks(proxy: ChartProxy, plot: CGRect, canvas: CGSize) -> some View {
+        ZStack(alignment: .topLeading) {
+            yourLine(proxy: proxy, plot: plot, canvas: canvas)
+            friendMarks(proxy: proxy, plot: plot, canvas: canvas)
+        }
+        .frame(width: canvas.width, height: canvas.height, alignment: .topLeading)
+    }
+
+    /// The user line and the user photo share one tip, in the overlay's coordinate space.
+    private func yourLine(proxy: ChartProxy, plot: CGRect, canvas: CGSize) -> some View {
+        let spots = stepSpots(yourSamples, proxy: proxy)
+        let width = plotLineWidth
+        return Color.clear
+            .frame(width: canvas.width, height: canvas.height)
+            .overlay(alignment: .topLeading) {
+                Canvas { context, _ in
+                    guard spots.count > 1, let start = spots.first else { return }
+                    var path = Path()
+                    path.move(to: start)
+                    for spot in spots.dropFirst() {
+                        path.addLine(to: spot)
+                    }
+                    context.stroke(
+                        path,
+                        with: .color(Palette.actual),
+                        style: StrokeStyle(lineWidth: width, lineCap: .round, lineJoin: .round)
+                    )
+                }
+                .frame(width: plot.width, height: plot.height, alignment: .topLeading)
+                .offset(x: plot.minX, y: plot.minY)
+            }
+            .allowsHitTesting(false)
+    }
+
+    /// Step corners in plot-local space. The last spot is the last sample, so the stroke ends on that point.
+    private func stepSpots(_ samples: [(date: Date, steps: Int)], proxy: ChartProxy) -> [CGPoint] {
+        let ordered = samples.sorted { $0.date < $1.date }
+        guard let first = ordered.first,
+              let origin = proxy.position(for: (x: first.date, y: first.steps)) else { return [] }
+        var spots = [origin]
+        var cursor = origin
+        for sample in ordered.dropFirst() {
+            guard let spot = proxy.position(for: (x: sample.date, y: sample.steps)) else { continue }
+            if abs(spot.x - cursor.x) > 0.5 {
+                spots.append(CGPoint(x: spot.x, y: cursor.y))
+            }
+            spots.append(spot)
+            cursor = spot
+        }
+        return spots
+    }
+
     @ViewBuilder
-    private func personMarks(proxy: ChartProxy, plot: CGRect) -> some View {
-        ForEach(friends) { friend in
+    private func friendMarks(proxy: ChartProxy, plot: CGRect, canvas: CGSize) -> some View {
+        ZStack(alignment: .topLeading) {
+            ForEach(shownFriends) { friend in
             if let sample = friend.samples.last, !friend.name.isEmpty,
                let plotPoint = proxy.position(for: (x: sample.date, y: sample.steps)) {
                 let x = plot.minX + plotPoint.x
@@ -282,12 +378,12 @@ struct ProgressChartView: View {
                         samples: friend.samples.map { (date: $0.date, steps: $0.steps) },
                         color: color,
                         proxy: proxy,
-                        plot: plot
+                        plot: plot,
+                        canvas: canvas
                     )
                     .zIndex(4)
                 }
                 if let photo = portraits[friend.id] {
-                    let placed = PlotPortraitRow.placement(diameter: portraitSize)
                     selectableMark(
                         id: friend.id,
                         name: friend.name,
@@ -303,7 +399,6 @@ struct ProgressChartView: View {
                             selected: selected
                         ),
                         y: y,
-                        accessoryOffset: placed.onRight ? PlotPortraitRow.circleShift : -PlotPortraitRow.circleShift,
                         stepsLift: PlotPortraitRow.stepsLift(diameter: portraitSize),
                         nudgeDrop: PlotPortraitRow.nudgeDrop(diameter: portraitSize),
                         scalesSelection: false
@@ -313,8 +408,6 @@ struct ProgressChartView: View {
                             color: color,
                             diameter: portraitSize,
                             borderWidth: photoBorder,
-                            dashThickness: dashThickness,
-                            onRight: placed.onRight,
                             selected: selected
                         )
                     }
@@ -342,20 +435,17 @@ struct ProgressChartView: View {
                 }
             }
         }
-        yourLine(proxy: proxy, plot: plot)
-            .zIndex(3)
-        if let point = day.points.last,
-           let plotPoint = proxy.position(for: (x: point.date, y: point.cumulativeSteps)) {
+        if let point = yourSamples.last,
+           let plotPoint = proxy.position(for: (x: point.date, y: point.steps)) {
             let x = plot.minX + plotPoint.x
             let y = plot.minY + plotPoint.y
             let selected = selectedPerson == youID
             let name = userName.isEmpty ? "You" : userName
             if let userPhoto {
-                let placed = PlotPortraitRow.placement(diameter: portraitSize)
                 selectableMark(
                     id: youID,
                     name: name,
-                    steps: point.cumulativeSteps,
+                    steps: point.steps,
                     color: .white,
                     selected: selected,
                     canNudge: false,
@@ -367,7 +457,6 @@ struct ProgressChartView: View {
                         selected: selected
                     ),
                     y: y,
-                    accessoryOffset: placed.onRight ? PlotPortraitRow.circleShift : -PlotPortraitRow.circleShift,
                     stepsLift: PlotPortraitRow.stepsLift(diameter: portraitSize),
                     nudgeDrop: PlotPortraitRow.nudgeDrop(diameter: portraitSize),
                     scalesSelection: false,
@@ -378,8 +467,6 @@ struct ProgressChartView: View {
                         color: .white,
                         diameter: portraitSize,
                         borderWidth: photoBorder,
-                        dashThickness: dashThickness,
-                        onRight: placed.onRight,
                         selected: selected
                     )
                 }
@@ -389,7 +476,7 @@ struct ProgressChartView: View {
                 selectableMark(
                     id: youID,
                     name: name,
-                    steps: point.cumulativeSteps,
+                    steps: point.steps,
                     color: .white,
                     selected: selected,
                     canNudge: false,
@@ -408,6 +495,8 @@ struct ProgressChartView: View {
                 }
             }
         }
+        }
+        .frame(width: canvas.width, height: canvas.height, alignment: .topLeading)
     }
 
     private func selectableMark<Mark: View>(
@@ -454,22 +543,13 @@ struct ProgressChartView: View {
         .zIndex(id == youID ? 3 : (selected ? 5 : 1))
     }
 
-    /// Your step line sits with your photo, above every friend until one of them is selected.
-    private func yourLine(proxy: ChartProxy, plot: CGRect) -> some View {
-        stepLine(
-            samples: day.points.map { (date: $0.date, steps: $0.cumulativeSteps) },
-            color: Palette.actual,
-            proxy: proxy,
-            plot: plot
-        )
-    }
-
     /// A step line in the overlay, so a selected person can paint over the other lines and photos.
     private func stepLine(
         samples: [(date: Date, steps: Int)],
         color: Color,
         proxy: ChartProxy,
-        plot: CGRect
+        plot: CGRect,
+        canvas: CGSize
     ) -> some View {
         let ordered = samples.sorted { $0.date < $1.date }
         var points: [CGPoint] = []
@@ -499,6 +579,7 @@ struct ProgressChartView: View {
                 style: StrokeStyle(lineWidth: width, lineCap: .round, lineJoin: .round)
             )
         }
+        .frame(width: canvas.width, height: canvas.height, alignment: .topLeading)
         .allowsHitTesting(false)
     }
 
@@ -575,9 +656,10 @@ struct ProgressChartView: View {
 
     /// The top of the chart is the goal, unless someone has already walked past it.
     private var goalCeiling: Double {
-        let mine = day.points.map(\.cumulativeSteps).max() ?? day.stats.steps
-        let theirs = friends.flatMap(\.samples).map(\.steps).max() ?? 0
-        let typical = day.average.map(\.steps).max() ?? 0
+        let mine = day.points.map(\.cumulativeSteps).filter(StepGoal.possible).max()
+            ?? (StepGoal.possible(day.stats.steps) ? day.stats.steps : 0)
+        let theirs = friends.flatMap(\.samples).map(\.steps).filter(StepGoal.possible).max() ?? 0
+        let typical = day.average.map(\.steps).filter(StepGoal.possible).max() ?? 0
         let peak = max(goal, mine, theirs, typical)
         if peak <= goal { return Double(goal) }
         return Double(peak) * 1.08
@@ -977,45 +1059,18 @@ private struct PlotPortrait: View {
     }
 }
 
-/// Dash, then the photo, so the circle sits clear of the latest point on the line.
+/// The photo's center is the last point on the line.
 private struct PlotPortraitRow: View {
-    static let dashLength: CGFloat = 12
-    static let gap: CGFloat = 4
-    /// How far the circle's center sits from the center of the dash-plus-circle row.
-    static var circleShift: CGFloat { (dashLength + gap) / 2 }
-
     var image: UIImage
     var color: Color
     var diameter: CGFloat
     var borderWidth: CGFloat
-    var dashThickness: CGFloat
-    var onRight: Bool
     var selected: Bool
 
     var body: some View {
-        HStack(spacing: Self.gap) {
-            if onRight {
-                dash
-                portrait
-            } else {
-                portrait
-                dash
-            }
-        }
-    }
-
-    private var portrait: some View {
         PlotPortrait(image: image, color: color, diameter: diameter, borderWidth: borderWidth)
             .scaleEffect(selected ? 1.5 : 1)
     }
-
-    private var dash: some View {
-        Capsule()
-            .fill(color)
-            .frame(width: Self.dashLength, height: dashThickness)
-    }
-
-    static func rowWidth(diameter: CGFloat) -> CGFloat { dashLength + gap + diameter }
 
     /// Selected photos draw at 1.5×. The step count sits above the nudge, and the nudge sits between that count and the circle.
     static func stepsLift(diameter: CGFloat) -> CGFloat {
@@ -1031,12 +1086,7 @@ private struct PlotPortraitRow: View {
     private static let nudgeHeight: CGFloat = 24
     private static let numberHeight: CGFloat = 16
 
-    /// Photos stay to the right of the point until that would pass the end of the day.
-    static func placement(diameter: CGFloat) -> (onRight: Bool, width: CGFloat) {
-        (true, rowWidth(diameter: diameter))
-    }
-
-    /// The circle's right edge stops at the end of the day, so a late point never draws the photo off screen.
+    /// The circle's center is the last point. A late point shifts left so the photo stays on the chart.
     static func centerX(
         pointX: CGFloat,
         diameter: CGFloat,
@@ -1044,12 +1094,10 @@ private struct PlotPortraitRow: View {
         borderWidth: Double,
         selected: Bool
     ) -> CGFloat {
-        let width = rowWidth(diameter: diameter)
         let scale: CGFloat = selected ? 1.5 : 1
         let border = CGFloat(borderWidth)
-        var center = pointX + width / 2
-        let portraitCenter = -width / 2 + dashLength + gap + diameter / 2
-        let visualRight = center + portraitCenter + (diameter * scale) / 2 + (border * scale) / 2
+        var center = pointX
+        let visualRight = center + (diameter * scale) / 2 + (border * scale) / 2
         if visualRight > dayEnd {
             center -= visualRight - dayEnd
         }

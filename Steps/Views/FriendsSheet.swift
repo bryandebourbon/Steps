@@ -26,6 +26,8 @@ struct FriendsSheet: View {
     @State private var signInError: String?
     @AppStorage("steps.addByProximity") private var addByProximity = false
     @AppStorage(WalkReminder.enabledKey) private var walkReminder = true
+    @AppStorage(WalkReminder.previewKey) private var walkPreview = ""
+    @AppStorage(NoonLead.enabledKey) private var noonLead = true
     @AppStorage(ChartBars.coloredKey, store: UserDefaults(suiteName: StepGoal.suite))
     private var coloredWeekBars = false
     @Environment(\.scenePhase) private var scenePhase
@@ -197,7 +199,7 @@ struct FriendsSheet: View {
     }
 
     private var reminderRow: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 14) {
             Toggle(isOn: $walkReminder) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Morning reminder")
@@ -208,7 +210,20 @@ struct FriendsSheet: View {
                 }
             }
             .tint(.white)
-            if walkReminder && notificationsDenied {
+            if walkReminder {
+                WeatherCredit()
+            }
+            Toggle(isOn: $noonLead) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Noon leader")
+                        .font(.system(size: 16, weight: .semibold))
+                    Text(noonDetail)
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(Color.white.opacity(0.55))
+                }
+            }
+            .tint(.white)
+            if (walkReminder || noonLead) && notificationsDenied {
                 Button("Open Settings") {
                     guard let url = URL(string: UIApplication.openSettingsURLString) else { return }
                     UIApplication.shared.open(url)
@@ -223,6 +238,15 @@ struct FriendsSheet: View {
         .onChange(of: walkReminder) { _, enabled in
             Task {
                 await WalkReminder.setEnabled(enabled)
+                notificationsDenied = await WalkReminder.isSystemDenied()
+            }
+        }
+        .onChange(of: noonLead) { _, enabled in
+            Task {
+                if let steps = liveSteps {
+                    NoonLead.remember(yourSteps: steps)
+                }
+                await NoonLead.setEnabled(enabled)
                 notificationsDenied = await WalkReminder.isSystemDenied()
             }
         }
@@ -257,7 +281,22 @@ struct FriendsSheet: View {
         if walkReminder && notificationsDenied {
             return "Notifications are off for Steps."
         }
-        return "Go for a walk at \(WalkReminder.timeLabel)"
+        if !walkPreview.isEmpty, walkPreview != WalkReminder.plainBody {
+            return walkPreview
+        }
+        return "A walk at \(WalkReminder.timeLabel), with the day's weather"
+    }
+
+    private var noonDetail: String {
+        if noonLead && notificationsDenied {
+            return "Notifications are off for Steps."
+        }
+        return "Who's ahead at \(NoonLead.timeLabel)"
+    }
+
+    private var liveSteps: Int? {
+        guard !store.usingSample, let day = store.day, Calendar.current.isDateInToday(day.date) else { return nil }
+        return day.stats.steps
     }
 
     private func shareGoal() async {

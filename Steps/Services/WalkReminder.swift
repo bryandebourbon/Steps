@@ -2,12 +2,15 @@ import Foundation
 import UIKit
 import UserNotifications
 
-/// Daily 9:00 reminder. CloudKit only pushes when a record changes, so the clock lives on the phone.
+/// Daily 9:00 reminder. The words include the day's rain, snow, and an easy time to walk when a forecast is on hand.
 enum WalkReminder {
     static let id = "steps.walk.morning"
     static let enabledKey = "steps.walkReminder.enabled"
+    static let previewKey = "steps.walkReminder.preview"
+    static let plainBody = "Go for a walk today."
     static let hour = 9
     static let minute = 0
+    private static let scheduledDays = 7
 
     static var isEnabled: Bool {
         get {
@@ -27,11 +30,11 @@ enum WalkReminder {
         return date.formatted(date: .omitted, time: .shortened)
     }
 
-    /// Keeps the repeating alert in sync with the switch. Pass `ask` when the user should see the system prompt.
+    /// Keeps the upcoming morning alerts in sync with the switch. Pass `ask` when the user should see the system prompt.
     static func refresh(ask: Bool = false) async {
         let center = UNUserNotificationCenter.current()
         guard isEnabled else {
-            center.removePendingNotificationRequests(withIdentifiers: [id])
+            await removePending(clearPreview: true)
             return
         }
         let settings = await center.notificationSettings()
@@ -40,18 +43,18 @@ enum WalkReminder {
             guard ask else { return }
             let granted = (try? await center.requestAuthorization(options: [.alert, .sound])) ?? false
             guard isEnabled else {
-                center.removePendingNotificationRequests(withIdentifiers: [id])
+                await removePending(clearPreview: true)
                 return
             }
             if granted {
-                await schedule()
+                await schedule(prompt: true)
                 UIApplication.shared.registerForRemoteNotifications()
             }
         case .authorized, .provisional, .ephemeral:
-            await schedule()
+            await schedule(prompt: ask)
             UIApplication.shared.registerForRemoteNotifications()
         case .denied:
-            center.removePendingNotificationRequests(withIdentifiers: [id])
+            await removePending(clearPreview: true)
         @unknown default:
             break
         }
@@ -67,16 +70,44 @@ enum WalkReminder {
         return status == .denied
     }
 
-    private static func schedule() async {
-        let content = UNMutableNotificationContent()
-        content.title = "Time for a walk"
-        content.body = "Go for a walk today."
-        content.sound = .default
-        var parts = DateComponents()
-        parts.hour = hour
-        parts.minute = minute
-        let trigger = UNCalendarNotificationTrigger(dateMatching: parts, repeats: true)
-        let request = UNNotificationRequest(identifier: id, content: content, trigger: trigger)
-        try? await UNUserNotificationCenter.current().add(request)
+    private static func schedule(prompt: Bool) async {
+        let advice = await WalkForecast.adviceByDay(prompt: prompt)
+        let center = UNUserNotificationCenter.current()
+        await removePending(clearPreview: false)
+        let calendar = Calendar.current
+        let now = Date()
+        var preview: String?
+        for offset in 0..<scheduledDays {
+            guard let day = calendar.date(byAdding: .day, value: offset, to: calendar.startOfDay(for: now)) else { continue }
+            var parts = calendar.dateComponents([.year, .month, .day], from: day)
+            parts.hour = hour
+            parts.minute = minute
+            guard let fire = calendar.date(from: parts), fire > now else { continue }
+            let key = WalkForecast.dayKey(day, calendar: calendar)
+            let body = advice[key] ?? plainBody
+            if preview == nil { preview = body }
+            let content = UNMutableNotificationContent()
+            content.title = "Time for a walk"
+            content.body = body
+            if body != plainBody {
+                content.subtitle = "\u{F8FF} Weather"
+            }
+            content.sound = .default
+            let trigger = UNCalendarNotificationTrigger(dateMatching: parts, repeats: false)
+            let request = UNNotificationRequest(identifier: "\(id).\(key)", content: content, trigger: trigger)
+            try? await center.add(request)
+        }
+        UserDefaults.standard.set(preview ?? "", forKey: previewKey)
+    }
+
+    private static func removePending(clearPreview: Bool) async {
+        let center = UNUserNotificationCenter.current()
+        let pending = await center.pendingNotificationRequests()
+        var ids = pending.map(\.identifier).filter { $0 == id || $0.hasPrefix("\(id).") }
+        ids.append(id)
+        center.removePendingNotificationRequests(withIdentifiers: ids)
+        if clearPreview {
+            UserDefaults.standard.set("", forKey: previewKey)
+        }
     }
 }

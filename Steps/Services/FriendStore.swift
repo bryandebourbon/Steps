@@ -595,10 +595,16 @@ final class FriendStore {
                             history = Self.storeCurve(history, code: friend.code, day: friendDay, samples: curve, zone: zone)
                         }
                     }
-                    let decoded = Self.decode(encoded, friendDay: friendDay, zone: zone, viewerStart: dayStart)
-                    let incoming = decoded.last?.steps ?? 0
-                    let held = previous.last?.steps ?? 0
-                    samples = !decoded.isEmpty && incoming >= held ? decoded : previous
+                    let decoded = Self.believable(Self.decode(encoded, friendDay: friendDay, zone: zone, viewerStart: dayStart))
+                    let kept = Self.believable(previous)
+                    var chosen = Self.chooseCurve(decoded, over: kept)
+                    if let meta = WeekSteps.AccountBlob.payload(from: encoded),
+                       let historyText = meta.history,
+                       let saved = ChartHistory.decode(historyText)[today] {
+                        let historic = Self.believable(DayCharts.samples(encoded: saved, day: today, zone: zone))
+                        chosen = Self.chooseCurve(chosen, over: historic)
+                    }
+                    samples = chosen
                     if let meta = WeekSteps.AccountBlob.payload(from: encoded) {
                         history = Self.storeShared(
                             history,
@@ -657,9 +663,9 @@ final class FriendStore {
             for (day, curve) in history {
                 guard let date = Self.startOfDay(day, zone: .current) else { continue }
                 let steps = Self.peak(curve)
-                guard steps > 0 else { continue }
+                guard steps > 0, steps <= StepGoal.maxInOneDay else { continue }
                 if let index = totals.firstIndex(where: { calendar.isDate($0.date, inSameDayAs: date) }) {
-                    totals[index].steps = max(totals[index].steps, steps)
+                    totals[index].steps = Self.higherDayCount(totals[index].steps, steps)
                 } else {
                     totals.append(DaySteps(date: date, steps: steps))
                 }
@@ -677,15 +683,18 @@ final class FriendStore {
         let calendar = Calendar.current
         for week in weeks {
             var item = history[week.id] ?? FriendHistory()
-            for total in week.totals where total.steps > 0 {
+            for total in week.totals where total.steps > 0 && total.steps <= StepGoal.maxInOneDay {
                 if let index = item.totals.firstIndex(where: { calendar.isDate($0.date, inSameDayAs: total.date) }) {
-                    item.totals[index].steps = max(item.totals[index].steps, total.steps)
+                    item.totals[index].steps = Self.higherDayCount(item.totals[index].steps, total.steps)
                 } else {
                     item.totals.append(total)
                 }
             }
-            for (key, samples) in week.curves where samples.contains(where: { $0.steps > 0 }) {
-                item.curves[key] = samples
+            for (key, samples) in week.curves {
+                let kept = Self.believable(samples)
+                if kept.contains(where: { $0.steps > 0 }) {
+                    item.curves[key] = Self.chooseCurve(kept, over: item.curves[key] ?? [])
+                }
             }
             item.totals.sort { $0.date < $1.date }
             history[week.id] = item
@@ -702,12 +711,12 @@ final class FriendStore {
     ) -> [String: FriendHistory] {
         var history = history
         var item = history[code] ?? FriendHistory()
-        item.curves[day] = samples
-        let steps = samples.map(\.steps).max() ?? 0
+        item.curves[day] = chooseCurve(samples, over: item.curves[day] ?? [])
+        let steps = samples.map(\.steps).filter { $0 <= StepGoal.maxInOneDay }.max() ?? 0
         if steps > 0, let date = startOfDay(day, zone: zone) {
             let calendar = Calendar.current
             if let index = item.totals.firstIndex(where: { calendar.isDate($0.date, inSameDayAs: date) }) {
-                item.totals[index].steps = max(item.totals[index].steps, steps)
+                item.totals[index].steps = higherDayCount(item.totals[index].steps, steps)
             } else {
                 item.totals.append(DaySteps(date: date, steps: steps))
             }
@@ -727,9 +736,9 @@ final class FriendStore {
         var history = history
         var item = history[code] ?? FriendHistory()
         let calendar = Calendar.current
-        for day in WeekSteps.decode(week) where day.steps > 0 {
+        for day in WeekSteps.decode(week) where day.steps > 0 && day.steps <= StepGoal.maxInOneDay {
             if let index = item.totals.firstIndex(where: { calendar.isDate($0.date, inSameDayAs: day.date) }) {
-                item.totals[index].steps = max(item.totals[index].steps, day.steps)
+                item.totals[index].steps = higherDayCount(item.totals[index].steps, day.steps)
             } else {
                 item.totals.append(day)
             }
@@ -738,7 +747,7 @@ final class FriendStore {
             for (key, encoded) in ChartHistory.decode(historyText) {
                 let samples = DayCharts.samples(encoded: encoded, day: key, zone: zone)
                 if samples.contains(where: { $0.steps > 0 }) {
-                    item.curves[key] = samples
+                    item.curves[key] = chooseCurve(samples, over: item.curves[key] ?? [])
                 }
             }
         }
@@ -750,7 +759,46 @@ final class FriendStore {
     private static func peak(_ encoded: String) -> Int {
         encoded.split(separator: ",").compactMap { part -> Int? in
             Int(part.split(separator: ":").last ?? "")
-        }.max() ?? 0
+        }.filter { $0 <= StepGoal.maxInOneDay }.max() ?? 0
+    }
+
+    /// Zero, then the whole total at one moment, is the vertical line. A real day has steps along the way.
+    private static func curveHasShape(_ samples: [FriendSample]) -> Bool {
+        guard let last = samples.last?.steps, last > 0 else { return false }
+        let earlier = samples.dropLast().map(\.steps).max() ?? 0
+        return earlier > last / 10
+    }
+
+    /// A newer total with no shape must not wipe a curve we already have.
+    private static func chooseCurve(_ incoming: [FriendSample], over held: [FriendSample]) -> [FriendSample] {
+        let incomingSteps = incoming.last?.steps ?? 0
+        let heldSteps = held.last?.steps ?? 0
+        let incomingShaped = curveHasShape(incoming)
+        let heldShaped = curveHasShape(held)
+        if heldShaped, !incomingShaped {
+            return liftTip(held, to: max(incomingSteps, heldSteps))
+        }
+        if incomingShaped, !heldShaped { return incoming }
+        if !incoming.isEmpty, incomingSteps >= heldSteps { return incoming }
+        return held.isEmpty ? incoming : held
+    }
+
+    private static func liftTip(_ samples: [FriendSample], to total: Int) -> [FriendSample] {
+        guard total <= StepGoal.maxInOneDay, let last = samples.last, total > last.steps else { return samples }
+        var copy = samples
+        copy[copy.count - 1] = FriendSample(id: last.id, date: last.date, steps: total)
+        return copy
+    }
+
+    /// Drops a step total no one can walk in a day, so one bad point cannot flatten the chart.
+    private static func believable(_ samples: [FriendSample]) -> [FriendSample] {
+        samples.filter { $0.steps <= StepGoal.maxInOneDay }
+    }
+
+    private static func higherDayCount(_ current: Int, _ incoming: Int) -> Int {
+        guard incoming <= StepGoal.maxInOneDay else { return min(current, StepGoal.maxInOneDay) }
+        if current > StepGoal.maxInOneDay { return incoming }
+        return max(current, incoming)
     }
 
     private func rememberedSamples(for code: String, day: String, start: Date) -> [FriendSample] {
@@ -759,9 +807,9 @@ final class FriendStore {
               cache.day == day,
               let curve = cache.curves.first(where: { $0.code == code }),
               curve.offsets.count == curve.steps.count else { return [] }
-        return zip(curve.offsets, curve.steps).enumerated().map { index, pair in
+        return Self.believable(zip(curve.offsets, curve.steps).enumerated().map { index, pair in
             FriendSample(id: index, date: start.addingTimeInterval(pair.0), steps: pair.1)
-        }
+        })
     }
 
     private func remember(_ curves: [FriendCurve], day: String, start: Date) {
@@ -786,7 +834,7 @@ final class FriendStore {
         for (code, days) in stored {
             var item = FriendHistory()
             item.totals = days.compactMap { key, steps in
-                guard steps > 0, let date = Self.startOfDay(key, zone: .current) else { return nil }
+                guard steps > 0, steps <= StepGoal.maxInOneDay, let date = Self.startOfDay(key, zone: .current) else { return nil }
                 return DaySteps(date: date, steps: steps)
             }.sorted { $0.date < $1.date }
             if !item.totals.isEmpty {
@@ -883,7 +931,7 @@ final class FriendStore {
     }
 
     private func upload(_ day: WalkDay, force: Bool) async {
-        guard day.source == .live else { return }
+        guard day.source == .live, Self.hasWalkShape(day) else { return }
         await ensureIdentity()
         guard identityReady else { return }
         let status = (try? await container.accountStatus()) ?? .couldNotDetermine
@@ -894,11 +942,13 @@ final class FriendStore {
         let savedPayload = payload
         let todayKey = Self.dayKey(day.startOfDay)
         let incoming = day.stats.steps
+        guard incoming > 0, StepGoal.possible(incoming) else { return }
         let saved = await performCloud { record, created in
             if !created,
                (record["day"] as? String) == todayKey,
                let existing = Self.storedSteps(record),
-               existing > incoming {
+               existing > incoming,
+               StepGoal.possible(existing) {
                 return false
             }
             if created {
@@ -1843,6 +1893,14 @@ final class FriendStore {
         return formatter.string(from: start)
     }
 
+    /// A day of two points, zero then the total, is what draws as a vertical line. Don’t send that.
+    private static func hasWalkShape(_ day: WalkDay) -> Bool {
+        let steps = day.points.map(\.cumulativeSteps)
+        guard let last = steps.last, last > 0, steps.count >= 3 else { return false }
+        let earlier = steps.dropLast().max() ?? 0
+        return earlier > last / 10
+    }
+
     private static func encode(_ day: WalkDay) -> String {
         var buckets: [Int: Int] = [:]
         for point in day.points {
@@ -1865,9 +1923,10 @@ final class FriendStore {
         guard origin < viewerEnd, friendEnd > viewerStart else { return [] }
 
         var points: [(date: Date, steps: Int)] = [(origin, 0)]
-        for part in encoded.split(separator: ",") {
+        let curve = WeekSteps.AccountBlob.steps(from: encoded)
+        for part in curve.split(separator: ",") {
             let bits = part.split(separator: ":")
-            guard bits.count == 2, let minute = Int(bits[0]), let steps = Int(bits[1]) else { continue }
+            guard bits.count == 2, let minute = Int(bits[0]), let steps = Int(bits[1]), steps <= StepGoal.maxInOneDay else { continue }
             points.append((origin.addingTimeInterval(TimeInterval(minute * 60)), steps))
         }
         points.sort { $0.date < $1.date }

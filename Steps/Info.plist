@@ -13,6 +13,8 @@
 	</array>
 	<key>NSCameraUsageDescription</key>
 	<string>Steps uses the camera to scan a friend’s code.</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>Steps uses your location to check rain, snow, and a good time to walk for the morning reminder.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Steps finds a nearby phone when you both have Friends open.</string>
 	<key>NSNearbyInteractionUsageDescription</key>

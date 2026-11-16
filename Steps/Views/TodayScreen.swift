@@ -297,14 +297,19 @@ struct TodayScreen: View {
     private var shownSteps: Int {
         if viewingToday {
             if store.isScrubbing, let steps = store.displayPoint?.cumulativeSteps {
-                return steps
+                return onScreen(steps)
             }
-            return store.day?.stats.steps ?? 0
+            return onScreen(store.day?.stats.steps ?? 0)
         }
         if let pastScrub, let pastDay, let point = pastDay.point(nearestTo: pastScrub) {
-            return point.cumulativeSteps
+            return onScreen(point.cumulativeSteps)
         }
-        return pastDay?.stats.steps ?? 0
+        return onScreen(pastDay?.stats.steps ?? 0)
+    }
+
+    /// A one-day total no person can walk stays off the headline.
+    private func onScreen(_ steps: Int) -> Int {
+        StepGoal.possible(steps) ? steps : 0
     }
 
     private func readyContent(_ day: WalkDay) -> some View {
@@ -391,7 +396,7 @@ struct TodayScreen: View {
             await reloadWeek()
         }
         .onChange(of: store.day?.stats.steps) { _, steps in
-            guard let steps else { return }
+            guard let steps, StepGoal.possible(steps) else { return }
             let today = Calendar.current.startOfDay(for: Date())
             if let index = week.firstIndex(where: { Calendar.current.isDate($0.date, inSameDayAs: today) }) {
                 week[index].steps = steps
@@ -480,22 +485,10 @@ struct TodayScreen: View {
 
     private func storedFriends(on date: Date) -> [FriendCurve] {
         let key = dayKey(date)
-        let start = Calendar.current.startOfDay(for: date)
-        let end = Calendar.current.date(byAdding: .day, value: 1, to: start)?.addingTimeInterval(-60) ?? start
         return friends.friends.compactMap { friend in
             guard let past = friends.pastDays[friend.id] else { return nil }
-            let samples: [FriendSample]
-            if let curve = past.curves[key], curve.contains(where: { $0.steps > 0 }) {
-                samples = curve
-            } else if let total = past.totals.first(where: { Calendar.current.isDate($0.date, inSameDayAs: start) }),
-                      total.steps > 0 {
-                samples = [
-                    FriendSample(id: 0, date: start, steps: 0),
-                    FriendSample(id: 1, date: end, steps: total.steps)
-                ]
-            } else {
-                return nil
-            }
+            guard let curve = past.curves[key], curve.contains(where: { $0.steps > 0 }) else { return nil }
+            let samples = curve
             return FriendCurve(id: friend.id, name: friend.name, colorIndex: friend.colorIndex, samples: samples)
         }
     }

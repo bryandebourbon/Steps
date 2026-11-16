@@ -20,6 +20,9 @@ final class WalkStore {
     @ObservationIgnored private var phonePoll: Task<Void, Never>?
     @ObservationIgnored private var healthPoll: Task<Void, Never>?
     @ObservationIgnored private var healthTimeline: [(date: Date, steps: Double)] = []
+    @ObservationIgnored private var phoneShape: [(date: Date, steps: Int)] = []
+    @ObservationIgnored private var phoneShapeBuiltAt: Date?
+    @ObservationIgnored private var shapeFetch: Task<Void, Never>?
     @ObservationIgnored private var liveDay: WalkDay?
     @ObservationIgnored private var weeklyAverage: [AverageSample] = []
     @ObservationIgnored private var weeklyAverageDay: Date?
@@ -192,6 +195,10 @@ final class WalkStore {
         healthSnapshot = nil
         stepClock.reset()
         healthTimeline = []
+        phoneShape = []
+        phoneShapeBuiltAt = nil
+        shapeFetch?.cancel()
+        shapeFetch = nil
         liveDay = nil
         scrubDate = nil
         startPedometerUpdates()
@@ -206,6 +213,9 @@ final class WalkStore {
         usingSample = false
         day = liveDay
         loadState = .ready
+        if !timelineHasSpread(healthTimeline) {
+            startPhoneShapeFetch()
+        }
         schedulePersist()
     }
 
@@ -215,7 +225,8 @@ final class WalkStore {
         guard let data = WidgetSnapshot.storedData(),
               let stored = try? JSONDecoder().decode(WidgetSnapshot.self, from: data),
               Calendar.current.isDateInToday(stored.dayStart),
-              stored.steps > 0 else { return false }
+              stored.steps > 0,
+              StepGoal.possible(stored.steps) else { return false }
         liveTotals = LiveTotals(steps: stored.steps, meters: 0, floors: 0, activeSeconds: 0)
         applyLiveDay()
         return true
@@ -230,7 +241,7 @@ final class WalkStore {
         // Leave that cache unread so this phone shows only its own pedometer.
         guard snap.usingSample else { return false }
         usingSample = snap.usingSample
-        liveTotals = snap.totals.map(clampedToToday)
+        liveTotals = snap.totals.map(clampedToToday).flatMap { StepGoal.possible($0.steps) ? $0 : nil }
         healthTimeline = snap.timeline
             .filter { Calendar.current.isDate($0.date, inSameDayAs: today) }
             .map { ($0.date, $0.steps) }
@@ -321,8 +332,12 @@ final class WalkStore {
         guard let day, !usingSample, Calendar.current.isDateInToday(day.date) else { return }
         let start = Calendar.current.startOfDay(for: day.date)
         let steps = day.stats.steps
+        guard StepGoal.possible(steps), steps > 0 else { return }
         var offsets = day.points.map { $0.date.timeIntervalSince(start) }
         var series = day.points.map(\.cumulativeSteps)
+        let possible = series.indices.filter { StepGoal.possible(series[$0]) }
+        offsets = possible.map { offsets[$0] }
+        series = possible.map { series[$0] }
         if series.last != steps {
             offsets.append(Date().timeIntervalSince(start))
             series.append(steps)
@@ -370,11 +385,11 @@ final class WalkStore {
 
     private func makeLiveDay() -> WalkDay? {
         let start = Calendar.current.startOfDay(for: Date())
-        let totals = liveTotals.map(clampedToToday)
-        let timeline = healthTimeline.filter { $0.date >= start }
-        let points = buildLivePoints(start: start, totals: totals, timeline: timeline)
+        let totals = liveTotals.map(clampedToToday).flatMap { StepGoal.possible($0.steps) ? $0 : nil }
+        let timeline = believableTimeline(healthTimeline.filter { $0.date >= start })
+        let points = buildLivePoints(start: start, totals: totals, timeline: timeline, phoneShape: phoneShape)
         let stats: DayStats
-        if let totals {
+        if let totals, StepGoal.possible(totals.steps) {
             stats = DayStats(
                 steps: totals.steps,
                 meters: totals.meters > 0 ? totals.meters : (points.last?.cumulativeMeters ?? 0),
@@ -385,8 +400,9 @@ final class WalkStore {
                 calories: max(1, Int(Double(totals.steps) * 0.0465))
             )
         } else if !points.isEmpty {
+            let walked = points.last?.cumulativeSteps ?? 0
             stats = DayStats(
-                steps: points.last?.cumulativeSteps ?? 0,
+                steps: StepGoal.possible(walked) ? walked : 0,
                 meters: points.last?.cumulativeMeters ?? 0,
                 activeSeconds: movingDuration(points),
                 flights: 0,
@@ -417,34 +433,53 @@ final class WalkStore {
         }
     }
 
+    /// True when the buckets actually span the day. One bucket with every step draws as a vertical line.
+    private func timelineHasSpread(_ timeline: [(date: Date, steps: Double)]) -> Bool {
+        let total = timeline.reduce(0) { $0 + $1.steps }
+        guard total > 0 else { return false }
+        let biggest = timeline.map(\.steps).max() ?? 0
+        let nonzero = timeline.filter { $0.steps > 0 }.count
+        return nonzero >= 3 && biggest < total * 0.85
+    }
+
     private func buildLivePoints(
         start: Date,
         totals: LiveTotals?,
-        timeline: [(date: Date, steps: Double)]
+        timeline: [(date: Date, steps: Double)],
+        phoneShape: [(date: Date, steps: Int)]
     ) -> [TrackPoint] {
         var points: [TrackPoint] = []
-        if timeline.isEmpty {
-            guard let totals, totals.steps > 0 else { return [] }
-            points = [
-                TrackPoint(
-                    id: 0,
-                    date: start,
-                    latitude: 0,
-                    longitude: 0,
-                    cumulativeSteps: 0,
-                    cumulativeMeters: 0,
-                    isMoving: false
-                ),
-                TrackPoint(
-                    id: 1,
-                    date: Date(),
-                    latitude: 0,
-                    longitude: 0,
-                    cumulativeSteps: totals.steps,
-                    cumulativeMeters: totals.meters,
-                    isMoving: true
+        if !timelineHasSpread(timeline) {
+            guard let totals, StepGoal.possible(totals.steps), phoneShape.contains(where: { $0.steps > 0 }) else { return [] }
+            let phoneEnd = max(phoneShape.last?.steps ?? 0, 1)
+            let scale = Double(totals.steps) / Double(phoneEnd)
+            for (index, sample) in phoneShape.enumerated() {
+                let steps = min(totals.steps, Int((Double(sample.steps) * scale).rounded()))
+                points.append(
+                    TrackPoint(
+                        id: index,
+                        date: sample.date,
+                        latitude: 0,
+                        longitude: 0,
+                        cumulativeSteps: steps,
+                        cumulativeMeters: Double(steps) * 0.712,
+                        isMoving: steps > 0
+                    )
                 )
-            ]
+            }
+            if let last = points.last, last.cumulativeSteps < totals.steps {
+                points.append(
+                    TrackPoint(
+                        id: points.count,
+                        date: Date(),
+                        latitude: 0,
+                        longitude: 0,
+                        cumulativeSteps: totals.steps,
+                        cumulativeMeters: max(last.cumulativeMeters, totals.meters),
+                        isMoving: true
+                    )
+                )
+            }
             return points
         }
 
@@ -464,7 +499,7 @@ final class WalkStore {
             )
         }
 
-        guard let totals, let lastPoint = points.last, lastPoint.cumulativeSteps < totals.steps else {
+        guard let totals, StepGoal.possible(totals.steps), let lastPoint = points.last, lastPoint.cumulativeSteps < totals.steps else {
             return points
         }
         let meters = max(lastPoint.cumulativeMeters, totals.meters)
@@ -607,18 +642,53 @@ final class WalkStore {
 
     private func publishSteps() {
         guard !usingSample else { return }
+        if !timelineHasSpread(healthTimeline) {
+            startPhoneShapeFetch()
+        }
         guard latestPhone != nil || healthSnapshot != nil || stepClock.hasHealth else { return }
         let steps = StepSource.countsAll() ? stepClock.steps : (latestPhone?.steps ?? 0)
+        guard steps > 0, StepGoal.possible(steps) else {
+            // An impossible total must not stay on screen. A later real reading replaces it.
+            if let liveTotals, !StepGoal.possible(liveTotals.steps) {
+                self.liveTotals = nil
+                rebuildLiveDay()
+            }
+            return
+        }
         let merged = LiveTotals(
             steps: steps,
             meters: max(latestPhone?.meters ?? 0, healthSnapshot?.meters ?? 0),
             floors: max(latestPhone?.floors ?? 0, healthSnapshot?.floors ?? 0),
             activeSeconds: max(latestPhone?.activeSeconds ?? 0, healthSnapshot?.activeSeconds ?? 0)
         )
-        if let liveTotals, merged.steps < liveTotals.steps { return }
+        if let liveTotals, StepGoal.possible(liveTotals.steps), merged.steps < liveTotals.steps { return }
         if merged == liveTotals { return }
         liveTotals = merged
         rebuildLiveDay()
+    }
+
+    /// Bucket totals that no person can walk are a bad Health read. Leave them out of the line.
+    private func believableTimeline(_ timeline: [(date: Date, steps: Double)]) -> [(date: Date, steps: Double)] {
+        let total = timeline.reduce(0) { $0 + $1.steps }
+        guard total <= Double(StepGoal.maxInOneDay) else { return [] }
+        return timeline
+    }
+
+    /// Reads this phone’s steps through the day so the line has a shape before Health’s buckets arrive.
+    private func startPhoneShapeFetch() {
+        if let phoneShapeBuiltAt, !phoneShape.isEmpty, Date().timeIntervalSince(phoneShapeBuiltAt) < 20 * 60 { return }
+        guard shapeFetch == nil else { return }
+        let start = Calendar.current.startOfDay(for: Date())
+        shapeFetch = Task { @MainActor in
+            let marks = await self.pedometer.cumulativeSteps(from: start, to: Date(), every: 30 * 60)
+            self.shapeFetch = nil
+            guard !Task.isCancelled, self.sessionDayStart == start else { return }
+            self.phoneShapeBuiltAt = Date()
+            let usable = marks.filter { StepGoal.possible($0.steps) }
+            guard usable.contains(where: { $0.steps > 0 }) else { return }
+            self.phoneShape = usable
+            self.rebuildLiveDay()
+        }
     }
 
     private func phoneToday(from start: Date) async -> LiveTotals? {
@@ -756,10 +826,11 @@ struct WidgetSnapshot: Codable {
     /// Writes today’s count into the shared app group the widget reads.
     /// A zero or failed read is ignored, so a saved day is not wiped.
     static func saveToday(dayStart: Date, steps: Int, cumulative: [(date: Date, steps: Int)]) {
-        guard steps > 0 else { return }
+        guard steps > 0, StepGoal.possible(steps) else { return }
         if let existing = decode(storedData()),
            Calendar.current.isDate(existing.dayStart, inSameDayAs: dayStart),
-           existing.steps > steps {
+           existing.steps > steps,
+           StepGoal.possible(existing.steps) {
             return
         }
         var offsets = cumulative.map { $0.date.timeIntervalSince(dayStart) }
@@ -776,6 +847,15 @@ struct WidgetSnapshot: Codable {
         guard let data = try? JSONEncoder().encode(snapshot) else { return }
         store(data)
         WeekSteps.rememberToday(steps)
+    }
+
+    /// Today’s saved count, when the widget file is still for this day.
+    static func storedStepsToday() -> Int? {
+        guard let snapshot = decode(storedData()),
+              Calendar.current.isDateInToday(snapshot.dayStart),
+              snapshot.steps > 0,
+              StepGoal.possible(snapshot.steps) else { return nil }
+        return snapshot.steps
     }
 
     /// The widget keeps a stale UserDefaults cache. The file is what it reads from disk.
@@ -859,15 +939,18 @@ enum StepRefresh {
         let phone = await PedometerService().query(from: start, to: now)?.steps ?? 0
         var steps = phone
         var cumulative: [(date: Date, steps: Int)] = []
-        if StepSource.countsAll(), let totals = await HealthKitService.shared.totals(from: start, to: now) {
+        if StepSource.countsAll(),
+           let totals = await HealthKitService.shared.totals(from: start, to: now),
+           StepGoal.possible(totals.steps) {
             steps = max(steps, totals.steps)
             var running = 0.0
             for bucket in await HealthKitService.shared.stepTimeline(from: start, to: now) {
                 running += bucket.steps
+                guard running <= Double(StepGoal.maxInOneDay) else { break }
                 cumulative.append((bucket.date, Int(running.rounded())))
             }
         }
-        guard steps > 0 else { return }
+        guard steps > 0, StepGoal.possible(steps) else { return }
         WidgetSnapshot.saveToday(dayStart: start, steps: steps, cumulative: cumulative)
         WidgetCenter.shared.reloadAllTimelines()
     }

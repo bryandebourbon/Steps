@@ -123,8 +123,9 @@ struct WeekBarChart: View {
             ZStack(alignment: .topLeading) {
                 HStack(alignment: .bottom, spacing: 10) {
                     ForEach(pageDays) { day in
-                        let hasSteps = day.steps > 0
-                        let fraction = min(1, max(0, Double(day.steps) / scale))
+                        let walked = StepGoal.possible(day.steps) ? day.steps : 0
+                        let hasSteps = walked > 0
+                        let fraction = min(1, max(0, Double(walked) / scale))
                         let barHeight: CGFloat = hasSteps ? max(4, maxBarHeight * CGFloat(fraction)) : 2.5
                         let isSelected = Calendar.current.isDate(day.date, inSameDayAs: selected)
                         VStack(spacing: 2) {
@@ -208,19 +209,21 @@ struct WeekBarChart: View {
     /// You at the bottom, then friends. Each color's slice is that person's share of the day's total.
     private func shares(for day: DaySteps) -> [(steps: Int, color: Color)] {
         var people: [(steps: Int, color: Color)] = []
-        if day.steps > 0 {
+        if day.steps > 0, StepGoal.possible(day.steps) {
             people.append((day.steps, Palette.actual))
         }
         for friend in friends {
             guard let match = friend.days.first(where: { Calendar.current.isDate($0.date, inSameDayAs: day.date) }),
-                  match.steps > 0 else { continue }
+                  match.steps > 0, StepGoal.possible(match.steps) else { continue }
             people.append((match.steps, Palette.friendColor(friend.colorIndex)))
         }
         return people
     }
 
     private func ceiling(for pageDays: [DaySteps]) -> Double {
-        Double(max(goal, pageDays.map(\.steps).max() ?? 0, 1))
+        let yours = pageDays.map(\.steps).filter(StepGoal.possible).max() ?? 0
+        let theirs = friends.flatMap(\.days).map(\.steps).filter(StepGoal.possible).max() ?? 0
+        return Double(max(goal, yours, theirs, 1))
     }
 
     private var accessibilityText: String {

@@ -19,24 +19,32 @@ struct StepClock {
     private var phoneAtBase = 0
 
     var steps: Int {
-        guard hasHealth else { return phoneSteps }
-        return base + max(0, phoneSteps - phoneAtBase)
+        let total = hasHealth ? base + max(0, phoneSteps - phoneAtBase) : phoneSteps
+        return StepGoal.possible(total) ? total : 0
     }
 
     mutating func recordPhone(_ steps: Int) {
+        guard StepGoal.possible(steps) else { return }
+        if !StepGoal.possible(phoneSteps) { phoneSteps = 0 }
         guard steps > phoneSteps else { return }
         phoneSteps = steps
     }
 
     /// `phoneStepsInHealth` is nil when this iPhone could not be picked out of Health.
     mutating func recordHealth(steps health: Int, phoneStepsInHealth: Int?) {
+        guard StepGoal.possible(health) else { return }
+        if !StepGoal.possible(phoneSteps) { phoneSteps = 0 }
+        if hasHealth, !StepGoal.possible(healthSteps) {
+            hasHealth = false
+            healthSteps = 0
+        }
         guard !hasHealth || health >= healthSteps else { return }
         if hasHealth, let phoneStepsInHealth, phoneStepsInHealth < healthPhoneSteps, health == healthSteps {
             return
         }
         let savedPhone: Int
         let missing: Int
-        if let saved = phoneStepsInHealth {
+        if let saved = phoneStepsInHealth, StepGoal.possible(saved) {
             savedPhone = max(0, saved)
             if saved == 0 {
                 missing = max(0, phoneSteps - health)
@@ -48,6 +56,7 @@ struct StepClock {
             missing = 0
         }
         let newBase = max(health, phoneSteps, health + missing)
+        guard StepGoal.possible(newBase) else { return }
         guard !hasHealth || newBase >= steps else { return }
         hasHealth = true
         healthSteps = health
@@ -96,6 +105,25 @@ final class PedometerService {
                 gate.run { continuation.resume(returning: nil) }
             }
         }
+    }
+
+    /// Cumulative steps at each mark. Used when Health has no intraday breakdown, so the chart is not one vertical jump.
+    func cumulativeSteps(from start: Date, to end: Date, every seconds: TimeInterval) async -> [(date: Date, steps: Int)] {
+        guard Self.isAvailable, end > start, seconds >= 60 else { return [] }
+        var marks: [(date: Date, steps: Int)] = [(start, 0)]
+        var cursor = start.addingTimeInterval(seconds)
+        var previous = 0
+        while cursor < end.addingTimeInterval(-30) {
+            let steps = await query(from: start, to: cursor)?.steps ?? previous
+            let value = max(steps, previous)
+            marks.append((cursor, value))
+            previous = value
+            cursor = cursor.addingTimeInterval(seconds)
+        }
+        if let last = await query(from: start, to: end)?.steps {
+            marks.append((end, max(last, previous)))
+        }
+        return marks
     }
 
     /// Steps sensed by this phone only, in 15-minute slices. HealthKit totals include every phone on the iCloud account.
@@ -221,7 +249,8 @@ final class PedometerService {
                     continuation.resume(returning: nil)
                     return
                 }
-                continuation.resume(returning: data.numberOfSteps.intValue)
+                let steps = data.numberOfSteps.intValue
+                continuation.resume(returning: StepGoal.possible(steps) ? steps : nil)
             }
         }
     }
@@ -229,9 +258,11 @@ final class PedometerService {
     private static func totals(from data: CMPedometerData, dayStart: Date) -> LiveTotals? {
         guard data.endDate >= dayStart else { return nil }
         if data.startDate < dayStart.addingTimeInterval(-90) { return nil }
+        let steps = data.numberOfSteps.intValue
+        guard StepGoal.possible(steps) else { return nil }
         let cap = max(0, data.endDate.timeIntervalSince(dayStart))
         return LiveTotals(
-            steps: data.numberOfSteps.intValue,
+            steps: steps,
             meters: data.distance?.doubleValue ?? 0,
             floors: data.floorsAscended?.intValue ?? 0,
             activeSeconds: min(data.endDate.timeIntervalSince(data.startDate), cap)

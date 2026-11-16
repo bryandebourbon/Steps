@@ -275,9 +275,14 @@ enum DayCharts {
             cumulative += sample.steps
             points.append(point(id: points.count, date: sample.date, steps: Int(cumulative.rounded())))
         }
-        if let total, let last = points.last, last.cumulativeSteps != total {
-            let end = Calendar.current.isDateInToday(start) ? Date() : last.date
-            points.append(point(id: points.count, date: end, steps: total))
+        // A second point at the same instant draws as a gap: the line stays on the buckets and the photo jumps to the total.
+        if let total, let last = points.indices.last, total > points[last].cumulativeSteps {
+            let when = Calendar.current.isDateInToday(start) ? Date() : points[last].date
+            if when.timeIntervalSince(points[last].date) < 1 {
+                points[last] = point(id: points[last].id, date: points[last].date, steps: total)
+            } else {
+                points.append(point(id: points.count, date: when, steps: total))
+            }
         }
         let steps = points.last?.cumulativeSteps ?? 0
         return WalkDay(
@@ -322,7 +327,7 @@ enum DayCharts {
         var points: [(date: Date, steps: Int)] = [(start, 0)]
         for part in encoded.split(separator: ",") {
             let bits = part.split(separator: ":")
-            guard bits.count == 2, let minute = Int(bits[0]), let steps = Int(bits[1]) else { continue }
+            guard bits.count == 2, let minute = Int(bits[0]), let steps = Int(bits[1]), steps <= StepGoal.maxInOneDay else { continue }
             points.append((start.addingTimeInterval(TimeInterval(minute * 60)), steps))
         }
         points.sort { $0.date < $1.date }

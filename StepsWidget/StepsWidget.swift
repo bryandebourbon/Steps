@@ -861,19 +861,23 @@ private enum WidgetRefresh {
     private static func updateSteps(start: Date, now: Date, includeHealth: Bool) async {
         var current = WidgetSnapshot.load(today: start)
         var previous = current?.steps ?? current?.points.last?.steps ?? 0
+        if previous > maxStepsInOneDay {
+            previous = 0
+            current = nil
+        }
         let phone = await pedometerTotal(from: start, to: now) ?? 0
-        if phone > previous {
+        if phone > previous, phone <= maxStepsInOneDay {
             current = saveExtended(start: start, now: now, total: phone, current: current) ?? current
             previous = max(previous, current?.steps ?? 0)
         }
         guard includeHealth, countsAllDevices() else { return }
         guard let health = await healthCurveLimited(from: start, to: now) else { return }
-        if let saved = WidgetSnapshot.load(today: start) {
+        if let saved = WidgetSnapshot.load(today: start), saved.steps <= maxStepsInOneDay {
             current = saved
             previous = max(previous, saved.steps)
         }
         let total = max(health.steps, phone, previous)
-        guard total > previous, total > 0 else { return }
+        guard total > previous, total > 0, total <= maxStepsInOneDay else { return }
         if health.steps >= phone {
             var points = health.points
             if points.last?.steps != total {
@@ -933,8 +937,16 @@ private enum WidgetRefresh {
         }
     }
 
+    /// Same ceiling as `StepGoal.maxInOneDay`. One person cannot walk past this in a day.
+    fileprivate static let maxStepsInOneDay = 200_000
+
     private static func saveSteps(start: Date, steps: Int, points: [StepSample]) {
-        if let existing = WidgetSnapshot.load(today: start), existing.steps > steps { return }
+        guard steps > 0, steps <= maxStepsInOneDay else { return }
+        if let existing = WidgetSnapshot.load(today: start),
+           existing.steps > steps,
+           existing.steps <= maxStepsInOneDay {
+            return
+        }
         let snapshot = WidgetSnapshot(
             dayStart: start,
             steps: steps,
@@ -990,6 +1002,7 @@ private enum WidgetRefresh {
             points.append(StepSample(id: index, date: bucket.0, steps: Int(cumulative.rounded())))
         }
         let total = points.last?.steps ?? 0
+        guard total <= maxStepsInOneDay else { return nil }
         if let last = points.last, end.timeIntervalSince(last.date) > 30 {
             points.append(StepSample(id: points.count, date: end, steps: total))
         }
@@ -1010,7 +1023,8 @@ private enum WidgetRefresh {
             pedometer.queryPedometerData(from: start, to: end) { data, error in
                 _ = pedometer
                 let steps = error == nil ? data?.numberOfSteps.intValue : nil
-                gate.run { continuation.resume(returning: steps) }
+                let usable = (steps != nil && steps! <= maxStepsInOneDay) ? steps : nil
+                gate.run { continuation.resume(returning: usable) }
             }
             Task {
                 try? await Task.sleep(nanoseconds: 2_000_000_000)
@@ -1038,15 +1052,20 @@ private enum StepsLoader {
     static func load() async -> StepsEntry {
         let now = Date()
         let start = Calendar.current.startOfDay(for: now)
-        if WidgetSnapshot.load(today: start) == nil {
+        let saved = WidgetSnapshot.load(today: start)
+        if saved == nil || (saved?.steps ?? 0) > WidgetRefresh.maxStepsInOneDay {
             await WidgetRefresh.refreshSteps(includeHealth: true)
         }
-        if let published = WidgetSnapshot.load(today: start) {
+        if let published = WidgetSnapshot.load(today: start),
+           published.steps > 0,
+           published.steps <= WidgetRefresh.maxStepsInOneDay {
             CurveCache.save(dayStart: start, steps: published.steps, points: published.points)
             let friends = WidgetFriends.load(today: start)
             return entry(now: now, start: start, steps: published.steps, points: published.points, friends: friends, goal: WidgetGoal.load(), userName: WidgetGoal.name(), average: WidgetAverage.load(today: start))
         }
-        if let cached = CurveCache.load(today: start) {
+        if let cached = CurveCache.load(today: start),
+           cached.steps > 0,
+           cached.steps <= WidgetRefresh.maxStepsInOneDay {
             return entry(now: now, start: start, steps: cached.steps, points: cached.points, goal: WidgetGoal.load(), userName: WidgetGoal.name(), average: WidgetAverage.load(today: start))
         }
         return StepsEntry(
