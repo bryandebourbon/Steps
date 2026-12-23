@@ -1,4 +1,5 @@
 import SwiftUI
+import CloudKit
 import UIKit
 
 struct TodayScreen: View {
@@ -7,6 +8,11 @@ struct TodayScreen: View {
     @Environment(AccountStore.self) private var account
     @Environment(\.scenePhase) private var scenePhase
     @State private var showFriends = false
+    @AppStorage("steps.chart.showWeather") private var showWeather = true
+    @State private var weather: WalkForecast.ChartConditions = .loading
+    @State private var latestWeatherRequest = UUID()
+    @State private var weatherRefreshFailed = false
+    @State private var weatherRetry = 0
     @State private var searchX: CGFloat = 0
     @State private var searchOpen = false
     @State private var searchProfile = false
@@ -223,9 +229,11 @@ struct TodayScreen: View {
             }
             scheduleProfileSync()
         }
+        .onChange(of: store.day?.points) { _, _ in
+            if let day = store.day { friends.note(day) }
+        }
         .onChange(of: store.day?.stats.steps) { _, _ in
             celebrateTenKIfNeeded()
-            if let day = store.day { friends.note(day) }
             scheduleProfileSync()
             scheduleChartSync()
         }
@@ -290,6 +298,16 @@ struct TodayScreen: View {
         }
     }
 
+    private struct WeatherRequest: Equatable {
+        let day: Date
+        let retry: Int
+    }
+
+    private var weatherRequest: WeatherRequest? {
+        guard scenePhase == .active, viewingToday else { return nil }
+        return WeatherRequest(day: Calendar.current.startOfDay(for: selectedDate), retry: weatherRetry)
+    }
+
     private var viewingToday: Bool {
         Calendar.current.isDateInToday(selectedDate)
     }
@@ -315,10 +333,13 @@ struct TodayScreen: View {
     private func readyContent(_ day: WalkDay) -> some View {
         GeometryReader { geo in
             let sixth = geo.size.height / 6
-            VStack(spacing: 0) {
+            let content = VStack(spacing: 0) {
                 header(for: day)
                     .padding(.top, 4)
                     .padding(.bottom, 3)
+                if viewingToday && !store.usingSample && day.source != .sample {
+                    RewardsRow(friends: friends)
+                }
                 if let note = friends.nudgeDeliveryNote {
                     Button(note) {
                         guard let url = URL(string: UIApplication.openNotificationSettingsURLString) else { return }
@@ -343,19 +364,29 @@ struct TodayScreen: View {
                 ProgressChartView(
                     day: chartDay(today: day),
                     scrubDate: viewingToday ? store.scrubDate : pastScrub,
+                    weather: showWeather && viewingToday ? weather : nil,
+                    weatherDays: showWeather && !store.usingSample ? week : nil,
+                    onWeatherDay: selectDay,
+                    weatherRefreshFailed: showWeather && viewingToday && weatherRefreshFailed,
+                    onWeatherRetry: {
+                        weather = .loading
+                        weatherRetry += 1
+                    },
                     celebrating: showTenKConfetti && viewingToday,
                     showCongratulations: showCongratulations && viewingToday,
                     burstID: confettiID,
                     friends: chartFriends,
-                    goal: goal,
                     userName: friends.displayName,
                     userPhoto: account.photo,
                     portraits: friends.memberPhotos,
                     onBegin: beginScrub(at:),
                     onChange: updateScrub(at:),
                     onEnd: endScrub,
-                    onNudge: { code in
-                        await friends.nudge(code: code)
+                    received: viewingToday && !store.usingSample ? friends.receivedToday : .init(),
+                    sentBadges: { viewingToday ? friends.sentBadges(to: $0) : .init() },
+                    availableReaction: { friends.availableReaction(to: $0) },
+                    onReaction: { code, reaction in
+                        await friends.send(reaction, to: code)
                     },
                     onHoldYou: openAccount
                 )
@@ -374,6 +405,19 @@ struct TodayScreen: View {
                     .allowsHitTesting(false)
             }
             .frame(width: geo.size.width, height: geo.size.height, alignment: .top)
+
+            if viewingToday {
+                ScrollView(.vertical) { content }
+                    .scrollIndicators(.hidden)
+                    .scrollBounceBehavior(.always, axes: .vertical)
+                    .refreshable {
+                        if let request = weatherRequest {
+                            await updateWeather(request, forceRefresh: true)
+                        }
+                    }
+            } else {
+                content
+            }
         }
         .sheet(isPresented: $showFriends) {
             FriendsSheet()
@@ -384,6 +428,9 @@ struct TodayScreen: View {
         .onChange(of: showFriends) { _, show in
             guard show else {
                 goal = StepGoal.load()
+                if !store.usingSample, let live = store.day, live.source == .live {
+                    RewardStore.shared.record([DaySteps(date: live.date, steps: live.stats.steps)], goal: goal)
+                }
                 return
             }
             if let day = store.day { friends.publishNow(day) }
@@ -395,8 +442,35 @@ struct TodayScreen: View {
         .task(id: store.usingSample) {
             await reloadWeek()
         }
+        .task(id: scenePhase == .active && !store.usingSample && day.source != .sample ? day.startOfDay : nil) {
+            guard scenePhase == .active, !store.usingSample, day.source != .sample else { return }
+            RewardStore.shared.sync()
+            await RewardStore.shared.refresh()
+        }
+        .onChange(of: friends.accountCreated) { _, created in
+            guard created != nil, !store.usingSample, day.source == .live else { return }
+            RewardStore.shared.record(week + [DaySteps(date: day.date, steps: day.stats.steps)], goal: StepGoal.load())
+            Task { await RewardStore.shared.refresh() }
+        }
+        .task(id: scenePhase) {
+            if scenePhase == .active { StationHistory.shared.sync() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .CKAccountChanged)) { _ in
+            StationHistory.shared.accountChanged()
+            RewardStore.shared.accountChanged()
+        }
+        .task(id: weatherRequest) {
+            guard let request = weatherRequest else { return }
+            while !Task.isCancelled {
+                await updateWeather(request, forceRefresh: false)
+                try? await Task.sleep(for: .seconds(30 * 60))
+            }
+        }
         .onChange(of: store.day?.stats.steps) { _, steps in
             guard let steps, StepGoal.possible(steps) else { return }
+            if !store.usingSample, let live = store.day, live.source != .sample {
+                RewardStore.shared.record([DaySteps(date: live.date, steps: steps)], goal: StepGoal.load())
+            }
             let today = Calendar.current.startOfDay(for: Date())
             if let index = week.firstIndex(where: { Calendar.current.isDate($0.date, inSameDayAs: today) }) {
                 week[index].steps = steps
@@ -404,6 +478,23 @@ struct TodayScreen: View {
         }
         .onChange(of: store.day?.date) { _, _ in
             Task { await catchNewDay() }
+        }
+    }
+
+    @MainActor
+    private func updateWeather(_ request: WeatherRequest, forceRefresh: Bool) async {
+        guard let end = Calendar.current.date(byAdding: .day, value: 1, to: request.day) else { return }
+        let id = UUID()
+        latestWeatherRequest = id
+        let result = await WalkForecast.chartConditions(
+            for: request.day..<end, prompt: request.retry > 0, forceRefresh: forceRefresh
+        )
+        guard !Task.isCancelled, id == latestWeatherRequest, request == weatherRequest else { return }
+        if forceRefresh, case .unavailable = result, case .loaded = weather {
+            weatherRefreshFailed = true
+        } else {
+            weatherRefreshFailed = false
+            weather = result
         }
     }
 
@@ -542,7 +633,6 @@ struct TodayScreen: View {
     private func weekBars(chartHeight: CGFloat) -> some View {
         WeekBarChart(
             days: week.isEmpty ? WeekSteps.placeholder(length: WeekSteps.historyDays) : week,
-            goal: goal,
             chartHeight: chartHeight,
             selected: selectedDate,
             friends: coloredWeekBars ? friendWeekMarks : [],
@@ -599,6 +689,9 @@ struct TodayScreen: View {
             todaySteps: store.day?.stats.steps,
             length: WeekSteps.historyDays
         )
+        if !store.usingSample, let live = store.day, live.source != .sample {
+            RewardStore.shared.record(week + [DaySteps(date: live.date, steps: live.stats.steps)], goal: StepGoal.load())
+        }
     }
 
     private func header(for day: WalkDay) -> some View {
@@ -624,6 +717,16 @@ struct TodayScreen: View {
                     .popover(isPresented: $showChartSettings, attachmentAnchor: .point(.bottom), arrowEdge: .top) {
                         ScrollView {
                             VStack(alignment: .leading, spacing: 14) {
+                                Text("Chart interval")
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                ChartIntervalControl()
+                                Toggle("Show weather", isOn: $showWeather)
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                    .frame(minWidth: 190)
+                                WeatherCredit()
+                                Divider()
                                 Text("Circle size")
                                     .font(.system(size: 15, weight: .semibold))
                                     .foregroundStyle(.white)

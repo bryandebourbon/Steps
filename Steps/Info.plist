@@ -19,8 +19,13 @@
 	<string>Steps finds a nearby phone when you both have Friends open.</string>
 	<key>NSNearbyInteractionUsageDescription</key>
 	<string>Steps uses proximity to add a friend when you hold your phones together.</string>
+	<key>BGTaskSchedulerPermittedIdentifiers</key>
+	<array>
+		<string>com.bryandebourbon.steps.weather-refresh</string>
+	</array>
 	<key>UIBackgroundModes</key>
 	<array>
+		<string>fetch</string>
 		<string>remote-notification</string>
 	</array>
 	<key>UILaunchScreen</key>

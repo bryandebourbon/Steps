@@ -4,7 +4,7 @@ enum Palette {
     static let ink = Color.white
     static let inkMuted = Color.white.opacity(0.55)
     static let card = Color.black
-    static let actual = Color.white
+    @MainActor static var actual: Color { RewardStore.shared.equipped.contains(.tide) ? .mint : .white }
     static let average = Color.white.opacity(0.32)
     static let behind = Color.white.opacity(0.72)
     static let ahead = Color.white

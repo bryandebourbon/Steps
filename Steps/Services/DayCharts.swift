@@ -15,7 +15,7 @@ enum DayCharts {
     static let recordType = "DayChart"
 
     private static let container = CKContainer(identifier: "iCloud.com.bryandebourbon.steps")
-    private static let savedKey = "steps.daycharts.saved"
+    private static let savedKey = "steps.daycharts.saved.minute.v1"
     private static var lastSaved: [String: String] = DayCharts.storedCurves()
 
     static func recordName(code: String, day: String) -> String {
@@ -256,7 +256,7 @@ enum DayCharts {
             let health = HealthKitService()
             _ = await health.requestReadAccess()
             let samples = await health.stepTimeline(from: start, to: end)
-            if !samples.isEmpty { return samples }
+            if samples.contains(where: { $0.steps > 0 }) { return samples }
         }
         guard PedometerService.isAvailable else { return [] }
         let pedometer = PedometerService()
@@ -318,7 +318,7 @@ enum DayCharts {
         for sample in deltas {
             cumulative += sample.steps
             let minute = max(0, Int(sample.date.timeIntervalSince(start) / 60))
-            buckets[(minute / 5) * 5] = Int(cumulative.rounded())
+            buckets[minute] = Int(cumulative.rounded())
         }
         return buckets.keys.sorted().map { "\($0):\(buckets[$0] ?? 0)" }.joined(separator: ",")
     }

@@ -68,6 +68,42 @@ struct FriendFolder: Codable, Identifiable, Equatable {
     }
 }
 
+enum FriendReaction: String, CaseIterable, Identifiable {
+    var id: String { rawValue }
+    case nudge, congrats
+
+    var sentLabel: String { self == .nudge ? "Nudge sent" : "Congrats sent" }
+    var actionLabel: String { self == .nudge ? "Nudge" : "Send Congrats 🎉" }
+    var subscriptionID: String { self == .nudge ? "steps.nudges" : "steps.congrats" }
+    var title: String { self == .nudge ? "Finish your steps" : "Congrats! 🎉" }
+    var alertKey: String { self == .nudge ? "NUDGE_ALERT" : "CONGRATS_ALERT" }
+}
+
+struct ReactionSender: Identifiable, Equatable {
+    let id: String
+    let code: String?
+    let name: String
+    let date: Date
+}
+
+struct ReceivedReactions: Equatable {
+    var nudges: [ReactionSender] = []
+    var congrats: [ReactionSender] = []
+
+    var badges: ReactionBadges {
+        ReactionBadges(nudges: nudges.count, hearts: congrats.count)
+    }
+}
+
+struct ReactionBadges: Equatable {
+    var nudges = 0
+    var hearts = 0
+
+    func includes(_ reaction: FriendReaction) -> Bool {
+        reaction == .nudge ? nudges > 0 : hearts > 0
+    }
+}
+
 @MainActor
 @Observable
 final class FriendStore {
@@ -75,6 +111,69 @@ final class FriendStore {
     static let friendLimit = 5
 
     private(set) var friends: [FriendCurve] = []
+    private struct ReactionDay {
+        let key: String
+        let interval: Range<Date>
+        let reaction: FriendReaction
+
+        func recordName(_ type: FriendReaction, from sender: String, to recipient: String) -> String {
+            "\(type.rawValue)#\(recipient)#\(key)#\(sender)"
+        }
+
+        func available(at now: Date) -> FriendReaction? {
+            interval.contains(now) ? reaction : nil
+        }
+    }
+
+    private var reactionDays: [String: ReactionDay] = [:]
+
+    private var sentReactions = Set<String>()
+    @ObservationIgnored private var sendingReactions = Set<String>()
+    private var inboxOwner = ""
+    private var inboxDay = ""
+    private var incoming = ReceivedReactions()
+
+    var receivedToday: ReceivedReactions {
+        inboxOwner == code && inboxDay == Self.dayKey(Date()) ? incoming : ReceivedReactions()
+    }
+
+    private func lastReactionKey(_ type: FriendReaction, from sender: String, to recipient: String) -> String {
+        "steps.lastReaction.\(sender).\(recipient).\(type.rawValue)"
+    }
+
+    func sentBadges(to recipient: String) -> ReactionBadges {
+        guard let day = reactionDays[recipient], day.available(at: Date()) != nil else { return .init() }
+        func sent(_ type: FriendReaction) -> Bool {
+            let id = day.recordName(type, from: code, to: recipient)
+            return sentReactions.contains(id) ||
+                defaults.string(forKey: lastReactionKey(type, from: code, to: recipient)) == id
+        }
+        return ReactionBadges(nudges: sent(.nudge) ? 1 : 0, hearts: sent(.congrats) ? 1 : 0)
+    }
+
+    func availableReaction(to code: String) -> FriendReaction? {
+        reactionDays[code]?.available(at: Date())
+    }
+
+    // Only the recipient's own current daily total can authorize a reaction.
+    private static func reactionDay(steps: Int?, day: String?, zone: String?) -> ReactionDay? {
+        guard let steps, StepGoal.possible(steps),
+              let day, let zone, let timeZone = TimeZone(identifier: zone),
+              let start = startOfDay(day, zone: timeZone) else { return nil }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = timeZone
+        guard let interval = calendar.dateInterval(of: .day, for: start) else { return nil }
+        return ReactionDay(key: day, interval: interval.start..<interval.end,
+                           reaction: steps < 10_000 ? .nudge : .congrats)
+    }
+
+    private func updateReactionDay(for code: String, from record: CKRecord) {
+        reactionDays[code] = Self.reactionDay(steps: Self.storedSteps(record),
+                                              day: record["day"] as? String,
+                                              zone: record["zone"] as? String)
+    }
+
+    private(set) var sharedStreaks: [String: Int] = [:]
     /// Past days already shared on each friend's Walker record, plus any DayChart rows.
     private(set) var pastDays: [String: FriendHistory] = [:] {
         didSet { saveWeekTotals() }
@@ -114,6 +213,18 @@ final class FriendStore {
     }
 
     private(set) var code: String
+    private var creationDates: [String: Date] = [:]
+    var accountCreated: Date? {
+        guard let key = FriendCode.normalize(code) else { return nil }
+        return creationDates[key] ?? (defaults.object(forKey: "steps.walker.created." + key) as? Date)
+    }
+
+    private func rememberCreation(_ record: CKRecord) {
+        guard let date = record.creationDate, let key = FriendCode.normalize(record.recordID.recordName),
+              key == code, creationDates[key] != date else { return }
+        creationDates[key] = date
+        defaults.set(date, forKey: "steps.walker.created." + key)
+    }
 
     private let defaults = UserDefaults.standard
     private let ubiquitous = NSUbiquitousKeyValueStore.default
@@ -136,7 +247,8 @@ final class FriendStore {
     private var directoryCache: [MemberProfile] = []
     private var directoryCachedAt = Date.distantPast
     private var photoMisses = Set<String>()
-    private var nudgeSubscriptionFor: String?
+    private var subscriptionsFor: [FriendReaction: String] = [:]
+    private var checkingReactions = false
     private var canonicalPhotos: [String: Data] = [:]
     private var canonicalFetchedAt = Date.distantPast
 
@@ -148,7 +260,6 @@ final class FriendStore {
     private static let curveKey = "steps.friendDayCache"
     private static let weekTotalsKey = "steps.friend.weekTotals"
     private static let widgetNameKey = "steps.displayName"
-    private static let nudgeOwner = "nudge"
     private static let seenNudgesKey = "steps.nudges.seen"
     private static let friendPhotosKey = "steps.friendPhotos"
     private static let foldersKey = "steps.friendFolders"
@@ -209,7 +320,7 @@ final class FriendStore {
                 if ticks.isMultiple(of: 4) {
                     await self?.refresh()
                 } else {
-                    await self?.deliverRecentNudges()
+                    await self?.deliverRecentReactions()
                 }
             }
         }
@@ -317,6 +428,7 @@ final class FriendStore {
         lastUpload = .distantPast
         saved = []
         friends = []
+        reactionDays.removeAll()
         message = nil
         persistSaved()
         let start = Calendar.current.startOfDay(for: Date())
@@ -329,6 +441,7 @@ final class FriendStore {
     /// This iCloud account’s code, name, and friends. A reinstall reads them back instead of minting a new code.
     func ensureIdentity() async {
         await resolveIdentity()
+        Telemetry.shared.checkpoint("identity", ok: identityReady, "ready=\(identityReady) code=\(code.isEmpty ? "none" : code)")
         guard identityReady else { return }
         _ = await ensurePublicRecord()
         guard !adoptedCloudName else { return }
@@ -398,7 +511,7 @@ final class FriendStore {
         identityReady = true
         pushIdentityToICloud()
         _ = await ensurePublicRecord()
-        await ensureNudgeSubscription()
+        await ensureReactionSubscriptions()
     }
 
     private func applyAccount(code remote: String, name: String?, friendsData: Data?) {
@@ -424,7 +537,7 @@ final class FriendStore {
         applyAccount(code: remote, name: ubiquitous.string(forKey: Self.nameKey), friendsData: ubiquitous.data(forKey: Self.savedKey))
         Task {
             _ = await self.ensurePublicRecord()
-            await self.ensureNudgeSubscription()
+            await self.ensureReactionSubscriptions()
         }
     }
 
@@ -536,6 +649,7 @@ final class FriendStore {
     func remove(code: String) {
         saved.removeAll { $0.code == code }
         friends.removeAll { $0.id == code }
+        reactionDays[code] = nil
         for index in folders.indices {
             folders[index].codes.removeAll { $0 == code }
         }
@@ -563,7 +677,7 @@ final class FriendStore {
     }
 
     func refresh() async {
-        await deliverRecentNudges()
+        await deliverRecentReactions()
         await pullFriendships()
         let sharedPhotos = await canonicalFriendPhotos()
         let dayStart = Calendar.current.startOfDay(for: Date())
@@ -571,6 +685,8 @@ final class FriendStore {
         var curves: [FriendCurve] = []
         var reachedNetwork = false
         var history = pastDays
+        var diagnostics: [String] = []
+        var anyBad = false
         for friend in saved {
             let visible = friends.first { $0.id == friend.code }?.samples ?? []
             let previous = visible.isEmpty
@@ -582,7 +698,24 @@ final class FriendStore {
                 let record = try await container.publicCloudDatabase.record(for: CKRecord.ID(recordName: friend.code))
                 reachedNetwork = true
                 name = (record["name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? friend.name
-                let ownPhoto = WeekSteps.AccountBlob.payload(from: record["samples"] as? String)?.photo
+                let sharedProfile = WeekSteps.AccountBlob.payload(from: record["samples"] as? String)
+                let ownPhoto = sharedProfile?.photo
+                var local = Calendar(identifier: .gregorian)
+                local.timeZone = (record["zone"] as? String).flatMap(TimeZone.init(identifier:)) ?? .current
+                let current = WalkingLedger.index(Date(), zone: local.timeZone)
+                var dates = Set(WeekSteps.decode(sharedProfile?.week ?? "").filter {
+                    WalkingLedger.qualifies($0.steps)
+                }.map { WalkingLedger.index($0.date) })
+                if let raw = record["day"] as? String, let date = Self.startOfDay(raw, zone: local.timeZone),
+                   let count = Self.storedSteps(record), WalkingLedger.qualifies(count) {
+                    dates.insert(WalkingLedger.index(date, zone: local.timeZone))
+                }
+                var cursor = dates.contains(current) ? current : current - 1
+                let firstDay = record.creationDate.map { WalkingLedger.index($0, zone: local.timeZone) } ?? current
+                var run = 0
+                while cursor >= firstDay && dates.contains(cursor) { run += 1; cursor -= 1 }
+                sharedStreaks[friend.code] = run
+                updateReactionDay(for: friend.code, from: record)
                 if let image = friendFace(code: friend.code, shared: sharedPhotos, ownPhoto: ownPhoto) {
                     memberPhotos[friend.code] = image
                     photoMisses.remove(friend.code)
@@ -605,6 +738,17 @@ final class FriendStore {
                         chosen = Self.chooseCurve(chosen, over: historic)
                     }
                     samples = chosen
+                    let diagnosis = Self.diagnose(
+                        code: friend.code,
+                        day: friendDay,
+                        today: today,
+                        zone: zone,
+                        viewerStart: dayStart,
+                        decoded: decoded,
+                        shown: chosen
+                    )
+                    diagnostics.append(diagnosis.text)
+                    anyBad = anyBad || diagnosis.bad
                     if let meta = WeekSteps.AccountBlob.payload(from: encoded) {
                         history = Self.storeShared(
                             history,
@@ -616,6 +760,8 @@ final class FriendStore {
                     }
                 } else {
                     samples = previous
+                    diagnostics.append("\(friend.code) NO_ROW_DATA")
+                    anyBad = true
                 }
                 if let index = saved.firstIndex(where: { $0.code == friend.code }), saved[index].name != name {
                     saved[index].name = name
@@ -623,16 +769,29 @@ final class FriendStore {
                 }
             } catch let error as CKError where error.code == .unknownItem {
                 reachedNetwork = true
+                reactionDays[friend.code] = nil
+                diagnostics.append("\(friend.code) MISSING_RECORD")
+                anyBad = true
                 continue
             } catch {
                 name = friend.name
                 samples = previous
+                diagnostics.append("\(friend.code) FETCH_FAILED")
+                anyBad = true
             }
             curves.append(FriendCurve(id: friend.code, name: name, colorIndex: friend.colorIndex, samples: samples))
+        }
+        if !saved.isEmpty {
+            Telemetry.shared.checkpoint(
+                "friends_refresh",
+                ok: !anyBad,
+                "net=\(reachedNetwork) viewerTZ=\(TimeZone.current.identifier) " + diagnostics.joined(separator: " | ")
+            )
         }
         pastDays = history
         friends = curves
         if reachedNetwork {
+            await restoreSentReactions()
             await pullFriendPhotoOverrides()
         }
         if reachedNetwork || curves.contains(where: { !$0.samples.isEmpty }) {
@@ -760,6 +919,32 @@ final class FriendStore {
         encoded.split(separator: ",").compactMap { part -> Int? in
             Int(part.split(separator: ":").last ?? "")
         }.filter { $0 <= StepGoal.maxInOneDay }.max() ?? 0
+    }
+
+    /// How a friend's row reads on this phone. FLAT_CARRY is a total from before this phone's midnight,
+    /// drawn as a flat line across today. That happens when a friend in an earlier time zone has not synced today.
+    private static func diagnose(
+        code: String,
+        day: String,
+        today: String,
+        zone: TimeZone,
+        viewerStart: Date,
+        decoded: [FriendSample],
+        shown: [FriendSample]
+    ) -> (text: String, bad: Bool) {
+        let kind: String
+        if decoded.isEmpty {
+            kind = "empty"
+        } else if decoded.count == 2, decoded[0].steps == decoded[1].steps, decoded[0].date == viewerStart {
+            kind = "FLAT_CARRY"
+        } else if curveHasShape(decoded) {
+            kind = "shaped"
+        } else {
+            kind = "SHAPELESS"
+        }
+        let stale = day == today ? "" : " STALE_DAY"
+        let text = "\(code) day=\(day)\(stale) tz=\(zone.identifier) rows=\(decoded.count) \(kind) shown=\(shown.last?.steps ?? 0)"
+        return (text, kind == "FLAT_CARRY" || kind == "SHAPELESS")
     }
 
     /// Zero, then the whole total at one moment, is the vertical line. A real day has steps along the way.
@@ -931,24 +1116,41 @@ final class FriendStore {
     }
 
     private func upload(_ day: WalkDay, force: Bool) async {
-        guard day.source == .live, Self.hasWalkShape(day) else { return }
+        guard day.source == .live else { return }
+        let shape = "steps=\(day.stats.steps) pts=\(day.points.count)"
+        guard Self.hasWalkShape(day) else {
+            // This is the silent skip that leaves a friend's row on yesterday. Count it.
+            Telemetry.shared.checkpoint("upload_skip", ok: false, "no_shape \(shape)")
+            return
+        }
         await ensureIdentity()
-        guard identityReady else { return }
+        guard identityReady else {
+            Telemetry.shared.checkpoint("upload_skip", ok: false, "identity_not_ready \(shape)")
+            return
+        }
         let status = (try? await container.accountStatus()) ?? .couldNotDetermine
-        guard status == .available else { return }
+        guard status == .available else {
+            Telemetry.shared.checkpoint("upload_skip", ok: false, "icloud=\(status.rawValue) \(shape)")
+            return
+        }
         let payload = Self.encode(day)
         let now = Date()
         if !force, payload == lastPayload, now.timeIntervalSince(lastUpload) < 45 { return }
         let savedPayload = payload
         let todayKey = Self.dayKey(day.startOfDay)
         let incoming = day.stats.steps
-        guard incoming > 0, StepGoal.possible(incoming) else { return }
+        guard incoming > 0, StepGoal.possible(incoming) else {
+            Telemetry.shared.checkpoint("upload_skip", ok: false, "impossible \(shape)")
+            return
+        }
+        var serverHigher: Int?
         let saved = await performCloud { record, created in
             if !created,
                (record["day"] as? String) == todayKey,
                let existing = Self.storedSteps(record),
                existing > incoming,
                StepGoal.possible(existing) {
+                serverHigher = existing
                 return false
             }
             if created {
@@ -962,6 +1164,13 @@ final class FriendStore {
             record["samples"] = WeekSteps.AccountBlob.compose(steps: savedPayload, payload: profile) as NSString
             record["steps"] = NSNumber(value: incoming)
             return true
+        }
+        if let serverHigher {
+            Telemetry.shared.checkpoint("upload_skip", "server_higher existing=\(serverHigher) \(shape)")
+        } else if saved {
+            Telemetry.shared.checkpoint("upload_saved", "day=\(todayKey) \(shape) bytes=\(payload.utf8.count)")
+        } else {
+            Telemetry.shared.checkpoint("upload_failed", ok: false, "day=\(todayKey) \(shape)")
         }
         if saved {
             lastPayload = payload
@@ -997,11 +1206,13 @@ final class FriendStore {
             } catch {
                 return false
             }
+            if !created { rememberCreation(record) }
             let shouldSave = fill(record, created)
             guard shouldSave else { return true }
             record["code"] = code as NSString
             do {
-                _ = try await database.save(record)
+                let saved = try await database.save(record)
+                rememberCreation(saved)
                 return true
             } catch let error as CKError where error.code == .serverRecordChanged {
                 continue
@@ -1122,7 +1333,7 @@ final class FriendStore {
     }
 
     private func otherParty(in record: CKRecord, than person: String) -> (code: String, name: String)? {
-        if (record["owner"] as? String) == Self.nudgeOwner { return nil }
+        if FriendReaction(rawValue: record["owner"] as? String ?? "") != nil { return nil }
         let owner = (record["owner"] as? String) ?? ""
         let friend = (record["friend"] as? String) ?? ""
         if owner == person, let code = FriendCode.normalize(friend) {
@@ -1145,7 +1356,8 @@ final class FriendStore {
                 resultsLimit: 20
             )
             return page.matchResults.compactMap { _, result in
-                if case .success(let record) = result { return record }
+                if case .success(let record) = result,
+                   FriendReaction(rawValue: record["owner"] as? String ?? "") == nil { return record }
                 return nil
             }
         } catch {
@@ -1189,6 +1401,7 @@ final class FriendStore {
         }
         for (_, result) in matches {
             guard case .success(let record) = result else { continue }
+            guard FriendReaction(rawValue: record["owner"] as? String ?? "") == nil else { continue }
             record[field] = new as NSString
             _ = try? await database.save(record)
         }
@@ -1211,53 +1424,58 @@ final class FriendStore {
         _ = try? await database.deleteSubscription(withID: "steps.friendships")
         let links = CKQuerySubscription(
             recordType: "Friendship",
-            predicate: NSPredicate(format: "NOT (owner == %@)", Self.nudgeOwner),
+            predicate: NSPredicate(format: "NOT (owner == %@) AND NOT (owner == %@)", FriendReaction.nudge.rawValue, FriendReaction.congrats.rawValue),
             subscriptionID: "steps.friendships",
             options: [.firesOnRecordCreation, .firesOnRecordUpdate, .firesOnRecordDeletion]
         )
         links.notificationInfo = info
         _ = try? await database.save(links)
-        await ensureNudgeSubscription()
+        await ensureReactionSubscriptions()
     }
 
-    /// Replaces any silent nudge subscription with a banner Apple can show while Steps is closed.
-    private func ensureNudgeSubscription() async {
+    private func ensureReactionSubscriptions() async {
         guard let mine = FriendCode.normalize(code) else { return }
-        guard nudgeSubscriptionFor != mine else { return }
         let database = container.publicCloudDatabase
-        _ = try? await database.deleteSubscription(withID: "steps.nudges")
-        let nudge = CKQuerySubscription(
-            recordType: "Friendship",
-            predicate: NSPredicate(format: "owner == %@ AND friend == %@", Self.nudgeOwner, mine),
-            subscriptionID: "steps.nudges",
-            options: .firesOnRecordCreation
-        )
-        let info = CKSubscription.NotificationInfo()
-        info.title = "Finish your steps"
-        info.alertLocalizationKey = "NUDGE_ALERT"
-        info.alertLocalizationArgs = ["ownerName"]
-        info.soundName = "default"
-        info.shouldSendContentAvailable = false
-        nudge.notificationInfo = info
-        do {
-            _ = try await database.save(nudge)
-            nudgeSubscriptionFor = mine
-        } catch {
-            nudgeSubscriptionFor = nil
+        for reaction in FriendReaction.allCases where subscriptionsFor[reaction] != mine {
+            let subscription = CKQuerySubscription(
+                recordType: "Friendship",
+                predicate: NSPredicate(format: "owner == %@ AND friend == %@", reaction.rawValue, mine),
+                subscriptionID: reaction.subscriptionID,
+                options: .firesOnRecordCreation
+            )
+            let info = CKSubscription.NotificationInfo()
+            info.title = reaction.title
+            info.alertLocalizationKey = reaction.alertKey
+            info.alertLocalizationArgs = ["ownerName"]
+            info.soundName = "default"
+            info.shouldSendContentAvailable = false
+            subscription.notificationInfo = info
+            do {
+                _ = try? await database.deleteSubscription(withID: reaction.subscriptionID)
+                _ = try await database.save(subscription)
+                subscriptionsFor[reaction] = mine
+            } catch {
+                subscriptionsFor[reaction] = nil
+            }
         }
     }
 
-    /// Marks a nudge seen once a banner is actually on screen. A silent wake must not consume it.
+    /// Marks a reaction seen once a banner is actually on screen. A silent wake must not consume it.
     func noteRemoteNudge(_ userInfo: [AnyHashable: Any], displayed: Bool) {
         guard let dictionary = userInfo as? [String: NSObject],
               let note = CKQueryNotification(fromRemoteNotificationDictionary: dictionary),
-              note.subscriptionID == "steps.nudges",
+              FriendReaction.allCases.contains(where: { $0.subscriptionID == note.subscriptionID }),
               let name = note.recordID?.recordName else { return }
         let showedAlert = displayed || !(note.alertBody ?? "").isEmpty
         guard showedAlert else { return }
-        var seen = Set(defaults.stringArray(forKey: Self.seenNudgesKey) ?? [])
-        seen.insert(name)
-        defaults.set(Array(seen.suffix(40)), forKey: Self.seenNudgesKey)
+        rememberReaction(name)
+    }
+
+    private func rememberReaction(_ name: String) {
+        var seen = defaults.stringArray(forKey: Self.seenNudgesKey) ?? []
+        guard !seen.contains(name) else { return }
+        seen.append(name)
+        defaults.set(Array(seen.suffix(100)), forKey: Self.seenNudgesKey)
     }
 
     /// Lock Screen, banners, or a scheduled summary can hold a nudge until the app opens.
@@ -1265,58 +1483,118 @@ final class FriendStore {
         let settings = await UNUserNotificationCenter.current().notificationSettings()
         switch settings.authorizationStatus {
         case .denied:
-            nudgeDeliveryNote = "Nudges are off for Steps."
+            nudgeDeliveryNote = "Nudges and congrats are off for Steps."
         case .notDetermined:
             nudgeDeliveryNote = nil
         default:
             if settings.lockScreenSetting == .disabled {
-                nudgeDeliveryNote = "Lock Screen alerts are off, so a nudge waits until you open Steps."
+                nudgeDeliveryNote = "Lock Screen alerts are off, so reactions wait until you open Steps."
             } else if settings.alertSetting == .disabled || settings.alertStyle == .none {
                 nudgeDeliveryNote = "Banners are off for Steps."
             } else if settings.scheduledDeliverySetting == .enabled {
-                nudgeDeliveryNote = "Nudges are held for a scheduled summary."
+                nudgeDeliveryNote = "Reactions are held for a scheduled summary."
             } else if settings.authorizationStatus == .provisional {
-                nudgeDeliveryNote = "Nudges are quiet. Allow banners for Steps."
+                nudgeDeliveryNote = "Reactions are quiet. Allow banners for Steps."
             } else {
                 nudgeDeliveryNote = nil
             }
         }
     }
 
-    /// Posts a banner for a nudge aimed at this phone. Older rows are marked seen so a relaunch does not replay them.
-    private func deliverRecentNudges() async {
+    // Restore other devices' sends and recognize pre-upgrade UUID records on this phone.
+    private func restoreSentReactions() async {
+        guard let mine = FriendCode.normalize(code) else { return }
+        var lookups: [CKRecord.ID: (String, Range<Date>)] = [:]
+        for friend in friends {
+            guard let day = reactionDays[friend.id], day.available(at: Date()) != nil else { continue }
+            for type in FriendReaction.allCases {
+                let name = day.recordName(type, from: mine, to: friend.id)
+                let key = lastReactionKey(type, from: mine, to: friend.id)
+                let previous = defaults.string(forKey: key)
+                if sentReactions.contains(name) || previous == name { continue }
+                lookups[CKRecord.ID(recordName: name)] = (name, day.interval)
+                if let previous, previous.split(separator: "#").count == 3 {
+                    lookups[CKRecord.ID(recordName: previous)] = (name, day.interval)
+                }
+            }
+        }
+        guard !lookups.isEmpty, let rows = try? await container.publicCloudDatabase.records(
+            for: Array(lookups.keys), desiredKeys: []
+        ), mine == code else { return }
+        for (id, result) in rows {
+            guard case .success(let row) = result, let (name, interval) = lookups[id],
+                  id.recordName == name || row.creationDate.map(interval.contains) == true else { continue }
+            sentReactions.insert(name)
+        }
+    }
+
+    private static func receivedReactions(_ records: [CKRecord], at now: Date) -> ReceivedReactions {
+        let today = Self.dayKey(now)
+        var grouped: [FriendReaction: [String: ReactionSender]] = [:]
+        for record in records {
+            guard let created = record.creationDate, Calendar.current.isDate(created, inSameDayAs: now),
+                  let type = FriendReaction(rawValue: record["owner"] as? String ?? "") else { continue }
+            let parts = record.recordID.recordName.components(separatedBy: "#")
+            if parts.count == 4 && parts[2] != today { continue }
+            // Older UUID rows have a display name but no friend code.
+            let code = parts.count == 4 ? FriendCode.normalize(parts[3]) : nil
+            let id = record.creatorUserRecordID?.recordName ?? code ?? record.recordID.recordName
+            if let prior = grouped[type]?[id], prior.date >= created { continue }
+            let name = (record["ownerName"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            grouped[type, default: [:]][id] = ReactionSender(
+                id: id, code: code, name: name.isEmpty ? "A friend" : name, date: created
+            )
+        }
+        func senders(_ type: FriendReaction) -> [ReactionSender] {
+            (grouped[type] ?? [:]).values.sorted {
+                $0.date == $1.date ? $0.id < $1.id : $0.date > $1.date
+            }
+        }
+        return ReceivedReactions(nudges: senders(.nudge), congrats: senders(.congrats))
+    }
+
+    /// Banner delivery and chart badges have independent lifetimes.
+    private func deliverRecentReactions() async {
+        guard !checkingReactions else { return }
+        checkingReactions = true
+        defer { checkingReactions = false }
         guard let mine = FriendCode.normalize(code) else { return }
         let status = (try? await container.accountStatus()) ?? .couldNotDetermine
         guard status == .available else { return }
-        let matches: [(CKRecord.ID, Result<CKRecord, Error>)]
+        let database = container.publicCloudDatabase
+        let query = CKQuery(recordType: "Friendship", predicate: NSPredicate(
+            format: "friend == %@ AND owner IN %@", mine, FriendReaction.allCases.map(\.rawValue)
+        ))
+        var records: [CKRecord] = []
         do {
-            matches = try await container.publicCloudDatabase.records(
-                matching: CKQuery(
-                    recordType: "Friendship",
-                    predicate: NSPredicate(format: "owner == %@ AND friend == %@", Self.nudgeOwner, mine)
-                ),
-                resultsLimit: 20
-            ).matchResults
-        } catch {
-            return
-        }
-        var seen = Set(defaults.stringArray(forKey: Self.seenNudgesKey) ?? [])
+            var page = try await database.records(matching: query, resultsLimit: 100)
+            while true {
+                for (_, result) in page.matchResults { records.append(try result.get()) }
+                guard let cursor = page.queryCursor else { break }
+                page = try await database.records(continuingMatchFrom: cursor, resultsLimit: 100)
+            }
+        } catch { return }
+        guard mine == code else { return }
+        let now = Date()
+        inboxOwner = mine
+        inboxDay = Self.dayKey(now)
+        incoming = Self.receivedReactions(records, at: now)
+
         let recent = Date().addingTimeInterval(-30 * 60)
-        for (_, result) in matches {
-            guard case .success(let record) = result else { continue }
+        for record in records {
+            guard let reaction = FriendReaction(rawValue: record["owner"] as? String ?? "") else { continue }
             let id = record.recordID.recordName
-            guard !seen.contains(id) else { continue }
+            guard !(defaults.stringArray(forKey: Self.seenNudgesKey) ?? []).contains(id) else { continue }
             let created = record.creationDate ?? Date()
             if created >= recent {
-                guard await postNudge(record) else { continue }
+                guard await postReaction(record, reaction) else { continue }
             }
-            seen.insert(id)
-            defaults.set(Array(seen.suffix(40)), forKey: Self.seenNudgesKey)
+            rememberReaction(id)
         }
     }
 
     @discardableResult
-    private func postNudge(_ record: CKRecord) async -> Bool {
+    private func postReaction(_ record: CKRecord, _ reaction: FriendReaction) async -> Bool {
         let center = UNUserNotificationCenter.current()
         var settings = await center.notificationSettings()
         if settings.authorizationStatus == .notDetermined {
@@ -1333,8 +1611,8 @@ final class FriendStore {
         }
         let sender = (record["ownerName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let content = UNMutableNotificationContent()
-        content.title = "Finish your steps"
-        content.body = "\(sender.isEmpty ? "A friend" : sender) nudged you to finish your steps."
+        content.title = reaction.title
+        content.body = String(format: NSLocalizedString(reaction.alertKey, comment: ""), sender.isEmpty ? "A friend" : sender)
         content.sound = .default
         let request = UNNotificationRequest(identifier: "nudge-\(record.recordID.recordName)", content: content, trigger: nil)
         do {
@@ -1345,41 +1623,69 @@ final class FriendStore {
         }
     }
 
-    /// Asks iCloud to alert `friendCode` to finish their steps. Their phone must have opened Steps once so it can subscribe.
-    func nudge(code friendCode: String) async -> Bool {
+    /// A reaction uses its own owner marker, never a real friendship code.
+    func send(_ reaction: FriendReaction, to friendCode: String) async -> Bool {
         await ensureIdentity()
         guard let friendCode = FriendCode.normalize(friendCode),
-              FriendCode.normalize(code) != nil,
-              friendCode != code else { return false }
+              let mine = FriendCode.normalize(code), friendCode != mine,
+              saved.contains(where: { $0.code == friendCode }) else { return false }
         let status = (try? await container.accountStatus()) ?? .couldNotDetermine
         guard status == .available else { return false }
         let database = container.publicCloudDatabase
-        let predicate = NSPredicate(format: "owner == %@ AND friend == %@", Self.nudgeOwner, friendCode)
-        if let matches = try? await database.records(
-            matching: CKQuery(recordType: "Friendship", predicate: predicate),
-            resultsLimit: 20
-        ).matchResults {
-            for (id, result) in matches {
-                guard case .success = result else { continue }
-                _ = try? await database.deleteRecord(withID: id)
-            }
+        // Recheck after the menu opens. Never substitute a different reaction.
+        guard let recipient = try? await database.record(for: CKRecord.ID(recordName: friendCode)) else {
+            return false
         }
+        updateReactionDay(for: friendCode, from: recipient)
+        guard let day = reactionDays[friendCode], day.available(at: Date()) == reaction,
+              !sentBadges(to: friendCode).includes(reaction), FriendCode.normalize(code) == mine,
+              saved.contains(where: { $0.code == friendCode }) else { return false }
         let sender = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prefix = "\(reaction.rawValue)#\(friendCode)#"
+        let name = day.recordName(reaction, from: mine, to: friendCode)
+        guard sendingReactions.insert(name).inserted else { return false }
+        defer { sendingReactions.remove(name) }
+        let key = lastReactionKey(reaction, from: mine, to: friendCode)
+        let previous = defaults.string(forKey: key)
+        if let previous, previous.split(separator: "#").count == 3 {
+            do {
+                let legacy = try await database.record(for: CKRecord.ID(recordName: previous))
+                if let created = legacy.creationDate, day.interval.contains(created) {
+                    sentReactions.insert(name)
+                    return false
+                }
+            } catch let error as CKError where error.code == .unknownItem {
+                // The old record has been removed.
+            } catch { return false }
+        }
+        guard day.interval.contains(Date()), code == mine else { return false }
         let record = CKRecord(
             recordType: "Friendship",
-            recordID: CKRecord.ID(recordName: "nudge#\(friendCode)#\(Int(Date().timeIntervalSince1970))")
+            recordID: CKRecord.ID(recordName: name)
         )
-        record["owner"] = Self.nudgeOwner as NSString
+        record["owner"] = reaction.rawValue as NSString
         record["friend"] = friendCode as NSString
         record["ownerName"] = (sender.isEmpty ? code : sender) as NSString
         record["friendName"] = friendCode as NSString
         record["name"] = (sender.isEmpty ? code : sender) as NSString
         do {
-            _ = try await database.save(record)
-            return true
-        } catch {
+            // A new record has no change tag. Concurrent creates for the same day
+            // must conflict, never overwrite or trigger a second creation alert.
+            let result = try await database.modifyRecords(
+                saving: [record], deleting: [], savePolicy: .ifServerRecordUnchanged, atomically: false
+            )
+            guard let saved = result.saveResults[record.recordID] else { return false }
+            _ = try saved.get()
+        } catch let error as CKError where error.code == .serverRecordChanged {
+            sentReactions.insert(name)
             return false
+        } catch { return false }
+        sentReactions.insert(name)
+        defaults.set(name, forKey: key)
+        if let previous, previous != name, previous.hasPrefix(prefix) {
+            Task { _ = try? await database.deleteRecord(withID: CKRecord.ID(recordName: previous)) }
         }
+        return true
     }
 
     private func persistSaved() {
@@ -1894,7 +2200,7 @@ final class FriendStore {
     }
 
     /// A day of two points, zero then the total, is what draws as a vertical line. Don’t send that.
-    private static func hasWalkShape(_ day: WalkDay) -> Bool {
+    static func hasWalkShape(_ day: WalkDay) -> Bool {
         let steps = day.points.map(\.cumulativeSteps)
         guard let last = steps.last, last > 0, steps.count >= 3 else { return false }
         let earlier = steps.dropLast().max() ?? 0
@@ -1905,7 +2211,7 @@ final class FriendStore {
         var buckets: [Int: Int] = [:]
         for point in day.points {
             let minute = max(0, Int(point.date.timeIntervalSince(day.startOfDay) / 60))
-            buckets[(minute / 5) * 5] = point.cumulativeSteps
+            buckets[minute] = point.cumulativeSteps
         }
         return buckets.keys.sorted().map { "\($0):\(buckets[$0] ?? 0)" }.joined(separator: ",")
     }

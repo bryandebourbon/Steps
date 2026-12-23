@@ -219,17 +219,12 @@ private struct StepsProvider: AppIntentTimelineProvider {
         let base = await entry(configuration)
         let now = Date()
         let calendar = Calendar.current
-        let entries = (0..<60).map { minute in
-            let date = now.addingTimeInterval(Double(minute) * 60)
-            if calendar.isDate(date, inSameDayAs: now) {
-                var entry = base
-                entry.date = date
-                return entry
-            }
-            return clearedForNewDay(base, on: date)
-        }
+        // The samples are identical until the next fetch. Avoid rendering an hour
+        // of duplicate charts, but still clear yesterday if the refresh is delayed.
         let midnight = calendar.date(byAdding: .day, value: 1, to: calendar.startOfDay(for: now))
             ?? now.addingTimeInterval(60 * 60)
+        let current = calendar.isDate(base.date, inSameDayAs: now) ? base : clearedForNewDay(base, on: now)
+        let entries = [current, clearedForNewDay(current, on: midnight)]
         let refresh = min(now.addingTimeInterval(15 * 60), midnight.addingTimeInterval(5))
         return Timeline(entries: entries, policy: .after(refresh))
     }
@@ -383,7 +378,7 @@ private struct StepsChartWidgetView: View {
                         )
                         .padding(chartPad)
                         .frame(width: innerWidth, height: chartHeight)
-                        WidgetWeekBars(days: entry.week, goal: entry.goal)
+                        WidgetWeekBars(days: entry.week)
                             .frame(width: innerWidth, height: barsBand)
                     }
                     .padding(edge)
@@ -452,59 +447,28 @@ private struct StepsChartWidgetView: View {
     }
 
     private func graph(in size: CGSize, showsNow: Bool = true, showsGoalAxis: Bool = false) -> some View {
+        let counts = [entry.steps] + entry.points.map(\.steps) + entry.friends.flatMap { $0.points.map(\.steps) }
+        let scale = StepChartScale(counts)
         let showCeiling = showsGoalAxis || size.height > 120
         let now = min(max(entry.date, entry.dayStart), entry.dayEnd.addingTimeInterval(-60))
         return Chart {
-            ForEach(Array(entry.friends.enumerated()), id: \.element.id) { index, friend in
-                ForEach(friend.points) { sample in
-                    LineMark(
-                        x: .value("Time", sample.date),
-                        y: .value("Steps", sample.steps),
-                        series: .value("Series", "Friend-\(index)")
-                    )
-                    .foregroundStyle(by: .value("Series", "Friend-\(index)"))
-                    .interpolationMethod(.stepEnd)
-                    .lineStyle(StrokeStyle(lineWidth: 2.5, lineCap: .round, lineJoin: .round))
-                }
-            }
             ForEach(entry.average) { sample in
                 LineMark(
                     x: .value("Time", sample.date),
                     y: .value("Average", sample.steps),
                     series: .value("Series", "Average")
                 )
-                .foregroundStyle(by: .value("Series", "Average"))
+                .foregroundStyle(Color.white.opacity(0.32))
                 .interpolationMethod(.catmullRom)
                 .lineStyle(StrokeStyle(lineWidth: 2))
             }
-            ForEach(entry.points) { sample in
-                LineMark(
-                    x: .value("Time", sample.date),
-                    y: .value("Steps", sample.steps),
-                    series: .value("Series", "Today")
-                )
-                .foregroundStyle(by: .value("Series", "Today"))
-                .interpolationMethod(.stepEnd)
-                    .lineStyle(StrokeStyle(lineWidth: max(2, size.width / 140), lineCap: .round, lineJoin: .round))
-            }
-            if showsNow {
-                RuleMark(x: .value("Now", now))
-                    .foregroundStyle(Color.white.opacity(0.8))
-                    .lineStyle(StrokeStyle(lineWidth: 1.25))
-            }
+            // Keep a coordinate system even without an average curve.
+            RuleMark(x: .value("Now", now))
+                .foregroundStyle(Color.clear)
         }
         .chartXScale(domain: entry.dayStart...entry.dayEnd)
-        .chartYScale(domain: 0...goalCeiling)
+        .chartYScale(domain: 0...scale.ceiling)
         .chartLegend(.hidden)
-        .chartForegroundStyleScale([
-            "Today": Color.white,
-            "Average": Color.white.opacity(0.32),
-            "Friend-0": WidgetFriend.color(0),
-            "Friend-1": WidgetFriend.color(1),
-            "Friend-2": WidgetFriend.color(2),
-            "Friend-3": WidgetFriend.color(3),
-            "Friend-4": WidgetFriend.color(4)
-        ])
         .chartXAxis {
             if showsNow {
                 AxisMarks(values: [now]) { value in
@@ -520,8 +484,8 @@ private struct StepsChartWidgetView: View {
         }
         .chartYAxis {
             if showCeiling {
-                AxisMarks(position: .trailing, values: goalMarks) { value in
-                    if value.as(Int.self) == entry.goal {
+                AxisMarks(position: .trailing, values: scale.marks) { value in
+                    if value.as(Int.self) == scale.top {
                         AxisGridLine(stroke: StrokeStyle(lineWidth: 0.6, dash: [4, 4]))
                             .foregroundStyle(Color.white.opacity(0.2))
                     }
@@ -536,7 +500,7 @@ private struct StepsChartWidgetView: View {
             }
         }
         .chartPlotStyle { plot in
-            plot.background(Color.clear)
+            plot.background(Color.clear).clipped()
         }
         .chartOverlay { proxy in
             GeometryReader { geo in
@@ -546,6 +510,11 @@ private struct StepsChartWidgetView: View {
                     let trailing = geo.size.width - 2
                     let portrait: CGFloat = size.width < 180 ? 18 : 22
                     ZStack {
+                    // One path per series instead of a Swift Charts mark per minute.
+                    ForEach(Array(entry.friends.enumerated()), id: \.element.id) { index, friend in
+                        stepLine(proxy: proxy, plot: plot, samples: friend.points,
+                                 color: WidgetFriend.color(index), width: 2.5)
+                    }
                     stepLine(proxy: proxy, plot: plot, samples: entry.points, color: .white, width: max(2, size.width / 140))
                         .zIndex(0)
                     if showsNow {
@@ -656,19 +625,6 @@ private struct StepsChartWidgetView: View {
         .stroke(Color.white.opacity(0.8), style: StrokeStyle(lineWidth: 1.25))
     }
 
-    private var goalMarks: [Int] {
-        let quarter = max(entry.goal / 4, 1)
-        return [quarter, quarter * 2, quarter * 3, entry.goal]
-    }
-
-    private var goalCeiling: Double {
-        let friendPeak = entry.friends.flatMap(\.points).map(\.steps).max() ?? 0
-        let mine = entry.points.map(\.steps).max() ?? entry.steps
-        let typical = entry.average.map(\.steps).max() ?? 0
-        let peak = max(entry.goal, mine, friendPeak, typical)
-        if peak <= entry.goal { return Double(entry.goal) }
-        return Double(peak) * 1.08
-    }
 
 }
 
@@ -790,6 +746,8 @@ private struct FriendPlotLabel: View {
 struct StepsWidgetBundle: WidgetBundle {
     var body: some Widget {
         StepsChartWidget()
+        OverTenKWidget()
+        WalkingStreakWidget()
     }
 }
 
@@ -828,7 +786,7 @@ struct RefreshStepsIntent: AppIntent {
         guard WidgetRefresh.begin() else { return .result() }
         defer { WidgetRefresh.end() }
         await WidgetRefresh.refreshSteps(includeHealth: true)
-        WidgetCenter.shared.reloadTimelines(ofKind: StepsChartWidget.kind)
+        WidgetCenter.shared.reloadAllTimelines()
         return .result()
     }
 }
@@ -977,7 +935,7 @@ private enum WidgetRefresh {
                 quantitySamplePredicate: predicate,
                 options: .cumulativeSum,
                 anchorDate: start,
-                intervalComponents: DateComponents(minute: 15)
+                intervalComponents: DateComponents(minute: 1)
             )
             query.initialResultsHandler = { _, collection, error in
                 _ = store
@@ -988,7 +946,7 @@ private enum WidgetRefresh {
                 var samples: [(Date, Double)] = []
                 collection.enumerateStatistics(from: start, to: end) { statistic, _ in
                     let value = statistic.sumQuantity()?.doubleValue(for: .count()) ?? 0
-                    samples.append((statistic.startDate, value))
+                    if statistic.startDate < end { samples.append((min(statistic.endDate, end), value)) }
                 }
                 continuation.resume(returning: samples)
             }
@@ -1294,23 +1252,17 @@ private enum WeekBarMemory {
 
 private struct WidgetWeekBars: View {
     var days: [WidgetWeek.Day]
-    var goal: Int
 
     private var displayDays: [WidgetWeek.Day] {
         days.isEmpty ? WidgetWeek.sample(todaySteps: 0) : days
-    }
-
-    private var scaleMax: Double {
-        let peak = Double(displayDays.map(\.steps).max() ?? 0)
-        return max(Double(goal) * 1.25, peak, 1)
     }
 
     var body: some View {
         GeometryReader { geo in
             let labelHeight: CGFloat = 11
             let maxBarHeight = max(8, geo.size.height - labelHeight - 2)
-            let goalFraction = CGFloat(Double(goal) / scaleMax)
-            let goalY = maxBarHeight * (1 - goalFraction)
+            let counts = displayDays.flatMap { [$0.steps] + $0.shares.map(\.steps) }
+            let scaleMax = StepChartScale(counts).ceiling
 
             ZStack(alignment: .topLeading) {
                 HStack(alignment: .bottom, spacing: 4) {
@@ -1332,20 +1284,18 @@ private struct WidgetWeekBars: View {
                     }
                 }
 
-                if goal > 0 {
-                    Path { path in
-                        path.move(to: CGPoint(x: 20, y: goalY))
-                        path.addLine(to: CGPoint(x: geo.size.width, y: goalY))
-                    }
-                    .stroke(
-                        Color.white.opacity(0.85),
-                        style: StrokeStyle(lineWidth: 0.8, lineCap: .round, dash: [3, 2.5])
-                    )
-                    Text(WidgetGoal.axisMark(goal))
-                        .font(.system(size: 7.5, weight: .semibold, design: .rounded).monospacedDigit())
-                        .foregroundStyle(Color.white.opacity(0.65))
-                        .position(x: 10, y: max(4, goalY))
+                Path { path in
+                    path.move(to: CGPoint(x: 20, y: 0))
+                    path.addLine(to: CGPoint(x: geo.size.width, y: 0))
                 }
+                .stroke(
+                    Color.white.opacity(0.85),
+                    style: StrokeStyle(lineWidth: 0.8, lineCap: .round, dash: [3, 2.5])
+                )
+                Text(WidgetGoal.axisMark(Int(scaleMax)))
+                    .font(.system(size: 7.5, weight: .semibold, design: .rounded).monospacedDigit())
+                    .foregroundStyle(Color.white.opacity(0.65))
+                    .position(x: 10, y: 4)
             }
         }
     }
@@ -1744,5 +1694,22 @@ private extension StepsEntry {
             average: AverageDay.curve(start: start),
             needsHealthAccess: false
         )
+    }
+}
+
+/// Read the same live and finished-day sources used by the existing Steps widget.
+enum AccessoryReadings {
+    static func read(at now: Date) -> (snapshot: [String: Int], counts: [Int: Int])? {
+        guard let group = UserDefaults(suiteName: WidgetSnapshot.suite),
+              let snapshot = group.dictionary(forKey: "steps.accessories.v1") as? [String: Int] else { return nil }
+        var counts = [Int: Int]()
+        for (date, steps) in WeekBarMemory.dates(WeekBarMemory.load()) {
+            counts[AccessoryCounts.day(date)] = steps
+        }
+        if let saved = WidgetSnapshot.load(today: now), saved.steps <= WidgetRefresh.maxStepsInOneDay {
+            let day = AccessoryCounts.day(now)
+            counts[day] = max(counts[day] ?? 0, saved.steps)
+        }
+        return (snapshot, counts)
     }
 }

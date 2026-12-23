@@ -2,6 +2,7 @@ import CoreLocation
 import Foundation
 import SwiftUI
 import WeatherKit
+import UserNotifications
 
 /// Turns a local hourly forecast into the 9:00 line. Precipitation gets a time and a nudge to walk before it.
 enum WalkForecast {
@@ -13,6 +14,7 @@ enum WalkForecast {
         var precipChance: Int
         var snowInches: Double
         var code: Int
+        var uvIndex: Int? = nil
 
         var sky: Sky {
             if code >= 95 { return .storm }
@@ -24,6 +26,69 @@ enum WalkForecast {
 
     enum Sky: Equatable {
         case clear, rain, snow, storm
+    }
+
+    enum ChartWeather: String, CaseIterable, Codable {
+        case rain, snow, highUV
+
+        var label: String {
+            switch self {
+            case .rain: "Rain"
+            case .snow: "Snow"
+            case .highUV: "UV 6+"
+            }
+        }
+
+        var color: Color {
+            switch self {
+            case .rain: .blue
+            case .snow: .cyan
+            case .highUV: .orange
+            }
+        }
+
+        func includes(_ hour: Hour) -> Bool {
+            switch self {
+            case .rain: hour.sky == .rain || hour.sky == .storm || hour.code == 68
+            case .snow: hour.sky == .snow || hour.code == 68
+            case .highUV: (hour.uvIndex ?? 0) >= 6
+            }
+        }
+
+        func intervals(in hours: [Hour], day: Range<Date>) -> [Range<Date>] {
+            var intervals: [Range<Date>] = []
+            for hour in hours.sorted(by: { $0.date < $1.date }) where includes(hour) {
+                let start = max(day.lowerBound, hour.date)
+                let end = min(day.upperBound, hour.date.addingTimeInterval(3600))
+                guard start < end else { continue }
+                if let last = intervals.last, start <= last.upperBound {
+                    intervals[intervals.count - 1] = last.lowerBound..<max(last.upperBound, end)
+                } else {
+                    intervals.append(start..<end)
+                }
+            }
+            return intervals
+        }
+    }
+
+    enum ChartConditions {
+        case loading, locationNeeded, locationDenied, unavailable, loaded([Hour])
+    }
+
+    @MainActor
+    static func chartConditions(for day: Range<Date>, prompt: Bool, forceRefresh: Bool = false) async -> ChartConditions {
+        if Calendar.current.isDateInToday(day.lowerBound),
+           let forecast = await load(prompt: prompt, forceRefresh: forceRefresh) {
+            let hours = forecast.hours.filter {
+                $0.date < day.upperBound && $0.date.addingTimeInterval(3600) > day.lowerBound
+            }
+            if !hours.isEmpty { return .loaded(hours) }
+        }
+        switch WalkPlace.shared.authorizationStatus {
+        case .notDetermined: return .locationNeeded
+        case .denied, .restricted: return .locationDenied
+        default: return .unavailable
+        }
     }
 
     private struct Block {
@@ -284,18 +349,30 @@ enum WalkForecast {
         var snowInches: Double
         var code: Int
         var feels: Double?
+        var uvIndex: Int?
     }
 
     @MainActor
-    private static func load(prompt: Bool) async -> Snapshot? {
-        if let cached = readCache(),
+    static func backgroundRefresh() async -> Bool {
+        await load(prompt: false, forceRefresh: true, background: true) != nil
+    }
+
+    @MainActor
+    private static func load(prompt: Bool, forceRefresh: Bool = false, background: Bool = false) async -> Snapshot? {
+        if !forceRefresh, let cached = readCache(),
            cached.heatDays != nil,
-           Date().timeIntervalSince(cached.fetchedAt) < 3 * 60 * 60 {
-            return snapshot(from: cached)
+           cached.hours.first?.uvIndex != nil,
+           Calendar.current.isDateInToday(cached.fetchedAt),
+           Date().timeIntervalSince(cached.fetchedAt) < 30 * 60 {
+            let saved = snapshot(from: cached)
+            await WeatherWalkWarnings.update(hours: saved.hours)
+            return saved
         }
-        let fallback = recentCache()
-        guard let place = await WalkPlace.shared.coordinate(prompt: prompt) else { return fallback }
+        let fallback = forceRefresh ? nil : recentCache()
+        let place = background ? WalkPlace.shared.backgroundCoordinate : await WalkPlace.shared.coordinate(prompt: prompt)
+        guard let place, !Task.isCancelled else { return fallback }
         guard let fresh = await fetch(latitude: place.latitude, longitude: place.longitude) else { return fallback }
+        guard !Task.isCancelled else { return fallback }
         let stored = Cache(
             fetchedAt: Date(),
             hours: fresh.hours.map {
@@ -305,7 +382,8 @@ enum WalkForecast {
                     precip: $0.precipChance,
                     snowInches: $0.snowInches,
                     code: $0.code,
-                    feels: $0.feelsLike
+                    feels: $0.feelsLike,
+                    uvIndex: $0.uvIndex
                 )
             },
             heatDays: Array(fresh.heatDays)
@@ -313,6 +391,7 @@ enum WalkForecast {
         if let data = try? JSONEncoder().encode(stored) {
             UserDefaults.standard.set(data, forKey: cacheKey)
         }
+        await WeatherWalkWarnings.update(hours: fresh.hours)
         return fresh
     }
 
@@ -323,7 +402,8 @@ enum WalkForecast {
             feelsLike: stored.feels ?? stored.tempF,
             precipChance: stored.precip,
             snowInches: stored.snowInches,
-            code: stored.code
+            code: stored.code,
+            uvIndex: stored.uvIndex
         )
     }
 
@@ -346,17 +426,38 @@ enum WalkForecast {
 
     private static func fetch(latitude: Double, longitude: Double) async -> Snapshot? {
         let place = CLLocation(latitude: latitude, longitude: longitude)
-        let start = Date()
-        guard let end = Calendar.current.date(byAdding: .day, value: 7, to: start) else { return nil }
-        guard let fetched = try? await WeatherService.shared.weather(
-            for: place,
-            including: .hourly(startDate: start, endDate: end),
-            .alerts
-        ) else { return nil }
-        return Snapshot(
-            hours: fetched.0.forecast.map(hour(from:)),
-            heatDays: heatDays(from: fetched.1 ?? [])
-        )
+        let calendar = Calendar.current
+        let start = calendar.startOfDay(for: Date())
+        guard let end = calendar.date(byAdding: .day, value: 7, to: start) else { return nil }
+        do {
+            let fetched = try await WeatherService.shared.weather(
+                for: place,
+                including: .hourly(startDate: start, endDate: end),
+                .alerts, .current
+            )
+            if !Task.isCancelled {
+                let current = fetched.2
+                var kinds = Set<ChartWeather>()
+                switch current.condition {
+                case .wintryMix: kinds = [.rain, .snow]
+                case .snow, .heavySnow, .flurries, .blizzard, .sunFlurries, .sleet, .hail:
+                    kinds.insert(.snow)
+                case .rain, .heavyRain, .drizzle, .sunShowers, .freezingRain, .freezingDrizzle:
+                    kinds.insert(.rain)
+                default:
+                    if current.precipitationIntensity.value > 0 { kinds.insert(.rain) }
+                }
+                if current.uvIndex.value >= 6 { kinds.insert(.highUV) }
+                await StationHistory.shared.recordCurrent(kinds, at: current.date)
+            }
+            return Snapshot(
+                hours: fetched.0.forecast.map(hour(from:)),
+                heatDays: heatDays(from: fetched.1 ?? [])
+            )
+        } catch {
+            // Attribution can succeed while hourly is denied or offline. Keep any recent cache.
+            return nil
+        }
     }
 
     private static func heatDays(from alerts: [WeatherAlert], calendar: Calendar = .current) -> Set<String> {
@@ -388,7 +489,8 @@ enum WalkForecast {
             feelsLike: sample.apparentTemperature.converted(to: .fahrenheit).value,
             precipChance: code == 0 ? chance : max(chance, 40),
             snowInches: snow,
-            code: code
+            code: code,
+            uvIndex: sample.uvIndex.value
         )
     }
 
@@ -417,6 +519,117 @@ enum WalkForecast {
                 return sample.precipitationChance >= 0.4 ? 61 : 0
             }
         }
+    }
+}
+
+@MainActor
+enum WeatherWalkWarnings {
+    static let enabledKey = "steps.weather.walkWarnings"
+    private static let prefix = "steps.walk.weather."
+    private static var revision = 0
+
+    static func update(hours: [WalkForecast.Hour]) async {
+        revision += 1
+        let current = revision
+        let center = UNUserNotificationCenter.current()
+        let pending = await center.pendingNotificationRequests().filter { $0.identifier.hasPrefix(prefix) }
+        let settings = await center.notificationSettings()
+        guard revision == current else { return }
+        let enabled = UserDefaults.standard.object(forKey: enabledKey) as? Bool ?? true
+        let permitted = [.authorized, .provisional, .ephemeral].contains(settings.authorizationStatus)
+        let now = Date()
+        let horizon = now.addingTimeInterval(48 * 3600)
+        var events: [Date: [String]] = [:]
+        if enabled && permitted {
+            let bounds = Calendar.current.startOfDay(for: now)..<horizon
+            for kind in WalkForecast.ChartWeather.allCases {
+                for interval in kind.intervals(in: hours, day: bounds) {
+                    guard interval.lowerBound > now else { continue }
+                    let name = kind == .highUV ? "high UV" : kind.label.lowercased()
+                    events[interval.lowerBound, default: []].append(name)
+                }
+            }
+        }
+        var requests: [UNNotificationRequest] = []
+        for (start, kinds) in events.sorted(by: { $0.key < $1.key }) {
+            let eventID = prefix + String(Int(start.timeIntervalSince1970))
+            for minutes in [30, 15] {
+                let fire = start.addingTimeInterval(-Double(minutes * 60))
+                guard fire > now else { continue }
+                let lastChance = minutes == 15
+                let id = lastChance ? eventID + ".lastChance" : eventID
+                let content = UNMutableNotificationContent()
+                content.title = lastChance ? "LAST CHANCE!" : "Time for a walk?"
+                let weather = kinds.joined(separator: " and ")
+                let time = start.formatted(date: .omitted, time: .shortened)
+                content.body = "Go for a walk now. Forecast: \(weather) around \(time)."
+                content.sound = .default
+                requests.append(request(id: id, content: content, fire: fire))
+            }
+        }
+        if enabled && permitted {
+            requests += clearingRequests(hours: hours, now: now, horizon: horizon)
+        }
+        let wanted = Set(requests.map(\.identifier))
+        center.removePendingNotificationRequests(withIdentifiers: pending.map(\.identifier).filter { !wanted.contains($0) })
+        for request in requests {
+            guard revision == current else { return }
+            if pending.contains(where: { $0.identifier == request.identifier && $0.content.body == request.content.body }) { continue }
+            do {
+                try await center.add(request)
+            } catch {
+                NSLog("Weather notification scheduling failed: %@", error.localizedDescription)
+            }
+        }
+    }
+
+    static func clearingRequests(hours: [WalkForecast.Hour], now: Date, horizon: Date) -> [UNNotificationRequest] {
+        let sorted = hours.sorted { $0.date < $1.date }
+        var requests: [UNNotificationRequest] = []
+        for (previous, next) in zip(sorted, sorted.dropFirst()) {
+            let end = next.date
+            guard end > now, end <= horizon, end.timeIntervalSince(previous.date) == 3600 else { continue }
+            let kinds = WalkForecast.ChartWeather.allCases
+            guard !kinds.contains(where: { $0.includes(next) }) else { continue }
+            let ending = kinds.filter { $0.includes(previous) }
+            guard !ending.isEmpty else { continue }
+
+            let subject: String
+            switch ending {
+            case [.rain]: subject = "Rain"
+            case [.snow]: subject = "Snow"
+            case [.highUV]: subject = "High UV"
+            default: subject = "Rough weather"
+            }
+            let precipitationOnly = ending == [.rain] || ending == [.snow]
+            let verb = precipitationOnly ? "stop" : "ease"
+            let past = precipitationOnly ? "stopped" : "eased"
+            let time = end.formatted(date: .omitted, time: .shortened)
+            for minutes in [30, 0] {
+                let fire = end.addingTimeInterval(-Double(minutes * 60))
+                guard fire > now else { continue }
+                let content = UNMutableNotificationContent()
+                if minutes == 30 {
+                    content.title = "\(subject) should \(verb) in 30 minutes"
+                    content.body = "Plan your walk for around \(time), when the forecast clears."
+                } else {
+                    content.title = "Time to get outside!"
+                    content.body = "\(subject) should have \(past) by now. Head out for a walk."
+                }
+                content.sound = .default
+                let id = prefix + "clear.\(Int(end.timeIntervalSince1970)).\(minutes)"
+                requests.append(request(id: id, content: content, fire: fire))
+            }
+        }
+        return requests
+    }
+
+    private static func request(id: String, content: UNNotificationContent, fire: Date) -> UNNotificationRequest {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = .gmt
+        let date = calendar.dateComponents([.calendar, .timeZone, .year, .month, .day, .hour, .minute], from: fire)
+        let trigger = UNCalendarNotificationTrigger(dateMatching: date, repeats: false)
+        return UNNotificationRequest(identifier: id, content: content, trigger: trigger)
     }
 }
 
@@ -460,8 +673,11 @@ final class WalkPlace: NSObject, CLLocationManagerDelegate {
     static let shared = WalkPlace()
 
     private let manager = CLLocationManager()
-    private var fixContinuation: CheckedContinuation<CLLocation?, Never>?
-    private var authContinuation: CheckedContinuation<CLAuthorizationStatus, Never>?
+    private var fixContinuations: [CheckedContinuation<CLLocation?, Never>] = []
+    private var fixTimeout: Task<Void, Never>?
+    private var authContinuations: [CheckedContinuation<CLAuthorizationStatus, Never>] = []
+
+    var authorizationStatus: CLAuthorizationStatus { manager.authorizationStatus }
     private let latKey = "steps.weather.lat"
     private let lonKey = "steps.weather.lon"
     private let locatedKey = "steps.weather.locatedAt"
@@ -470,6 +686,11 @@ final class WalkPlace: NSObject, CLLocationManagerDelegate {
         super.init()
         manager.delegate = self
         manager.desiredAccuracy = kCLLocationAccuracyKilometer
+    }
+
+    var backgroundCoordinate: CLLocationCoordinate2D? {
+        guard authorizationStatus == .authorizedAlways || authorizationStatus == .authorizedWhenInUse else { return nil }
+        return cachedCoordinate(maxAge: 24 * 60 * 60)
     }
 
     func coordinate(prompt: Bool) async -> CLLocationCoordinate2D? {
@@ -509,34 +730,43 @@ final class WalkPlace: NSObject, CLLocationManagerDelegate {
 
     private func requestAuthorization() async -> CLAuthorizationStatus {
         await withCheckedContinuation { continuation in
-            authContinuation = continuation
-            manager.requestWhenInUseAuthorization()
+            authContinuations.append(continuation)
+            if authContinuations.count == 1 { manager.requestWhenInUseAuthorization() }
         }
     }
 
     private func requestFix() async -> CLLocation? {
         await withCheckedContinuation { continuation in
-            fixContinuation = continuation
+            fixContinuations.append(continuation)
+            guard fixContinuations.count == 1 else { return }
             manager.requestLocation()
-            Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 8_000_000_000)
+            fixTimeout = Task { @MainActor in
+                try? await Task.sleep(for: .seconds(8))
+                guard !Task.isCancelled else { return }
                 self.resumeFix(nil)
             }
         }
     }
 
     private func resumeFix(_ location: CLLocation?) {
-        guard let fixContinuation else { return }
-        self.fixContinuation = nil
-        fixContinuation.resume(returning: location)
+        fixTimeout?.cancel()
+        fixTimeout = nil
+        let continuations = fixContinuations
+        fixContinuations.removeAll()
+        for continuation in continuations {
+            continuation.resume(returning: location)
+        }
     }
 
     nonisolated func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
         let status = manager.authorizationStatus
         Task { @MainActor in
-            guard let authContinuation = self.authContinuation, status != .notDetermined else { return }
-            self.authContinuation = nil
-            authContinuation.resume(returning: status)
+            guard status != .notDetermined else { return }
+            let continuations = self.authContinuations
+            self.authContinuations.removeAll()
+            for continuation in continuations {
+                continuation.resume(returning: status)
+            }
         }
     }
 

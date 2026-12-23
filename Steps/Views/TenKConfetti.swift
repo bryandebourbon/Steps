@@ -315,9 +315,11 @@ private enum ConfettiArtwork {
         }
     }
 
-    static func cells(depth: ConfettiDepth) -> [CAEmitterCell] {
+    @MainActor static func cells(depth: ConfettiDepth) -> [CAEmitterCell] {
         let flight = flight(depth)
-        return colors.flatMap { color in
+        let aurora: [UIColor] = [.systemMint, .cyan, .systemPurple, .systemTeal, .white, .systemIndigo, .systemMint, .cyan, .systemGreen]
+        let palette = RewardStore.shared.equipped.contains(.aurora) ? aurora : colors
+        return palette.flatMap { color in
             [image(color: color, circle: false), image(color: color, circle: true)].map { contents in
                 let cell = CAEmitterCell()
                 cell.contents = contents

@@ -25,6 +25,7 @@ struct FriendsSheet: View {
     @State private var savingFriend: String?
     @State private var signInError: String?
     @AppStorage("steps.addByProximity") private var addByProximity = false
+    @AppStorage(WeatherWalkWarnings.enabledKey) private var weatherWarnings = true
     @AppStorage(WalkReminder.enabledKey) private var walkReminder = true
     @AppStorage(WalkReminder.previewKey) private var walkPreview = ""
     @AppStorage(NoonLead.enabledKey) private var noonLead = true
@@ -32,6 +33,10 @@ struct FriendsSheet: View {
     private var coloredWeekBars = false
     @Environment(\.scenePhase) private var scenePhase
     @State private var notificationsDenied = false
+    @State private var morningBusy = false
+    @State private var noonBusy = false
+    @State private var notePreview: String?
+    @AppStorage(Telemetry.enabledKey) private var shareDiagnostics = true
 
     var body: some View {
         ZStack {
@@ -42,6 +47,7 @@ struct FriendsSheet: View {
                     goalButton
                     reminderRow
                     coloredBarsRow
+                    diagnosticsRow
                     showCodeButton
                     addButtons
                     if entering {
@@ -212,10 +218,28 @@ struct FriendsSheet: View {
             .tint(.white)
             if walkReminder {
                 WeatherCredit()
+                Button {
+                    Task { await tryMorningNote() }
+                } label: {
+                    Text(morningBusy ? "Sending…" : "Try morning note")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .tint(.white)
+                .disabled(morningBusy)
             }
+            Toggle(isOn: $weatherWarnings) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Weather walk warnings")
+                    Text("Before rain, snow, or high UV, then 30 minutes before and when conditions clear.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .tint(.white)
             Toggle(isOn: $noonLead) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Noon leader")
+                    Text("Noon walk")
                         .font(.system(size: 16, weight: .semibold))
                     Text(noonDetail)
                         .font(.system(size: 13, weight: .medium))
@@ -223,7 +247,18 @@ struct FriendsSheet: View {
                 }
             }
             .tint(.white)
-            if (walkReminder || noonLead) && notificationsDenied {
+            if noonLead {
+                Button {
+                    Task { await tryNoonNote() }
+                } label: {
+                    Text(noonBusy ? "Sending…" : "Try noon note")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .tint(.white)
+                .disabled(noonBusy)
+            }
+            if (walkReminder || noonLead || weatherWarnings) && notificationsDenied {
                 Button("Open Settings") {
                     guard let url = URL(string: UIApplication.openSettingsURLString) else { return }
                     UIApplication.shared.open(url)
@@ -241,6 +276,20 @@ struct FriendsSheet: View {
                 notificationsDenied = await WalkReminder.isSystemDenied()
             }
         }
+        .onChange(of: weatherWarnings) { _, enabled in
+            Task {
+                if enabled {
+                    _ = await WalkReminder.allowAlertsForPreview(.current(), ask: true)
+                    let start = Calendar.current.startOfDay(for: Date())
+                    if let end = Calendar.current.date(byAdding: .day, value: 1, to: start) {
+                        _ = await WalkForecast.chartConditions(for: start..<end, prompt: true)
+                    }
+                } else {
+                    await WeatherWalkWarnings.update(hours: [])
+                }
+                notificationsDenied = await WalkReminder.isSystemDenied()
+            }
+        }
         .onChange(of: noonLead) { _, enabled in
             Task {
                 if let steps = liveSteps {
@@ -255,6 +304,30 @@ struct FriendsSheet: View {
             guard phase == .active else { return }
             Task { notificationsDenied = await WalkReminder.isSystemDenied() }
         }
+        .alert("Steps note", isPresented: Binding(
+            get: { notePreview != nil },
+            set: { if !$0 { notePreview = nil } }
+        )) {
+            Button("OK", role: .cancel) { notePreview = nil }
+        } message: {
+            Text(notePreview ?? "")
+        }
+    }
+
+    private var diagnosticsRow: some View {
+        Toggle(isOn: $shareDiagnostics) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Share diagnostics")
+                    .font(.system(size: 16, weight: .semibold))
+                Text("App version, phone model, and sync checkpoints, to fix problems. No location.")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(Color.white.opacity(0.55))
+            }
+        }
+        .tint(.white)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 
     private var coloredBarsRow: some View {
@@ -284,6 +357,9 @@ struct FriendsSheet: View {
         if !walkPreview.isEmpty, walkPreview != WalkReminder.plainBody {
             return walkPreview
         }
+        if !walkPreview.isEmpty, walkPreview == WalkReminder.plainBody {
+            return "Allow Location for Steps to add today’s weather"
+        }
         return "A walk at \(WalkReminder.timeLabel), with the day's weather"
     }
 
@@ -291,12 +367,40 @@ struct FriendsSheet: View {
         if noonLead && notificationsDenied {
             return "Notifications are off for Steps."
         }
-        return "Who's ahead at \(NoonLead.timeLabel)"
+        return "Who's out walking at \(NoonLead.timeLabel)"
     }
 
     private var liveSteps: Int? {
         guard !store.usingSample, let day = store.day, Calendar.current.isDateInToday(day.date) else { return nil }
         return day.stats.steps
+    }
+
+    private func tryMorningNote() async {
+        guard !morningBusy else { return }
+        morningBusy = true
+        defer { morningBusy = false }
+        if let body = await WalkReminder.previewNow() {
+            walkPreview = body
+            notePreview = body
+        } else {
+            notificationsDenied = true
+            notePreview = "Notifications are off for Steps. Turn them on in Settings, then try again."
+        }
+    }
+
+    private func tryNoonNote() async {
+        guard !noonBusy else { return }
+        noonBusy = true
+        defer { noonBusy = false }
+        if let steps = liveSteps {
+            NoonLead.remember(yourSteps: steps)
+        }
+        if let text = await NoonLead.previewNow() {
+            notePreview = text
+        } else {
+            notificationsDenied = true
+            notePreview = "Notifications are off for Steps. Turn them on in Settings, then try again."
+        }
     }
 
     private func shareGoal() async {

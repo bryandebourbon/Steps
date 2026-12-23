@@ -105,6 +105,8 @@ final class WalkStore {
     func pushWidgetOnExit() {
         publishWidgetSnapshot()
         WidgetCenter.shared.reloadTimelines(ofKind: "StepsChart")
+        WidgetCenter.shared.reloadTimelines(ofKind: "StepsWalkingStreak")
+        WidgetCenter.shared.reloadTimelines(ofKind: "StepsOverTenK")
         beginWidgetExitWindow()
     }
 
@@ -343,6 +345,9 @@ final class WalkStore {
             series.append(steps)
         }
         let snapshotPoints = zip(offsets, series).map { (date: start.addingTimeInterval($0.0), steps: $0.1) }
+        if WalkingLedger.qualifies(steps) {
+            RewardStore.shared.record([DaySteps(date: start, steps: steps)], goal: StepGoal.load())
+        }
         WidgetSnapshot.saveToday(dayStart: start, steps: steps, cumulative: snapshotPoints)
         guard let defaults = UserDefaults(suiteName: WidgetSnapshot.suite) else { return }
         if !weeklyAverage.isEmpty {
@@ -451,10 +456,9 @@ final class WalkStore {
         var points: [TrackPoint] = []
         if !timelineHasSpread(timeline) {
             guard let totals, StepGoal.possible(totals.steps), phoneShape.contains(where: { $0.steps > 0 }) else { return [] }
-            let phoneEnd = max(phoneShape.last?.steps ?? 0, 1)
-            let scale = Double(totals.steps) / Double(phoneEnd)
+            // Never redistribute an unplaced live increase across earlier minutes.
             for (index, sample) in phoneShape.enumerated() {
-                let steps = min(totals.steps, Int((Double(sample.steps) * scale).rounded()))
+                let steps = min(totals.steps, sample.steps)
                 points.append(
                     TrackPoint(
                         id: index,
@@ -514,7 +518,7 @@ final class WalkStore {
             isMoving: true
         )
         // Slide the live tip forward instead of adding a point on every step.
-        if now.timeIntervalSince(lastPoint.date) < 20 {
+        if Calendar.current.isDate(now, equalTo: lastPoint.date, toGranularity: .minute) {
             points[points.count - 1] = TrackPoint(
                 id: lastPoint.id,
                 date: now,
@@ -581,7 +585,10 @@ final class WalkStore {
 
     private func adoptPhone(_ phone: LiveTotals) {
         guard !usingSample else { return }
-        if let latestPhone, phone.steps <= latestPhone.steps { return }
+        if let latestPhone, phone.steps <= latestPhone.steps {
+            if !timelineHasSpread(healthTimeline) { startPhoneShapeFetch() }
+            return
+        }
         latestPhone = phone
         if StepSource.countsAll() {
             stepClock.recordPhone(phone.steps)
@@ -604,7 +611,11 @@ final class WalkStore {
         _ = await health.requestReadAccess()
         async let readingTask = health.stepReading(from: start, to: Date())
         async let totalsTask = health.totals(from: start, to: Date())
-        async let timelineTask = health.stepTimeline(from: start, to: Date())
+        // Keep fast live totals separate from the more expensive daily curve.
+        let now = Date()
+        let needsCurve = healthTimeline.last.map {
+            !Calendar.current.isDate($0.date, equalTo: now, toGranularity: .minute)
+        } ?? true
         let reading = await readingTask
         let totals = await totalsTask
         if sessionDayStart == start, StepSource.countsAll(), let reading {
@@ -617,11 +628,14 @@ final class WalkStore {
             }
             publishSteps()
         }
-        let samples = await timelineTask
+        guard needsCurve || healthTimeline.isEmpty ||
+                reading?.steps != Int(healthTimeline.reduce(0.0) { $0 + $1.steps }.rounded()) else { return }
+        let samples = await health.stepTimeline(from: start, to: now)
         guard sessionDayStart == start, StepSource.countsAll() else { return }
-        if !samples.isEmpty {
+        // A finer trace can arrive after the total has already been published.
+        if !samples.isEmpty, !samples.elementsEqual(healthTimeline, by: { $0.steps == $1.steps }) {
             healthTimeline = samples
-            publishSteps()
+            rebuildLiveDay()
         }
     }
 
@@ -676,14 +690,16 @@ final class WalkStore {
 
     /// Reads this phone’s steps through the day so the line has a shape before Health’s buckets arrive.
     private func startPhoneShapeFetch() {
-        if let phoneShapeBuiltAt, !phoneShape.isEmpty, Date().timeIntervalSince(phoneShapeBuiltAt) < 20 * 60 { return }
+        if let phoneShapeBuiltAt, Calendar.current.isDate(phoneShapeBuiltAt, equalTo: Date(), toGranularity: .minute) { return }
         guard shapeFetch == nil else { return }
         let start = Calendar.current.startOfDay(for: Date())
         shapeFetch = Task { @MainActor in
-            let marks = await self.pedometer.cumulativeSteps(from: start, to: Date(), every: 30 * 60)
-            self.shapeFetch = nil
+            let end = Date()
+            let marks = await self.pedometer.cumulativeSteps(from: start, to: end)
             guard !Task.isCancelled, self.sessionDayStart == start else { return }
-            self.phoneShapeBuiltAt = Date()
+            self.shapeFetch = nil
+            self.phoneShapeBuiltAt = end
+            guard !self.timelineHasSpread(self.healthTimeline) else { return }
             let usable = marks.filter { StepGoal.possible($0.steps) }
             guard usable.contains(where: { $0.steps > 0 }) else { return }
             self.phoneShape = usable
@@ -724,16 +740,12 @@ final class WalkStore {
             if let phone = await pedometer.query(from: start, to: Date()) {
                 adoptPhone(phone)
             }
-            if flush || healthTimeline.isEmpty {
-                let buckets = await pedometer.stepBuckets(from: start, to: Date())
-                if !buckets.isEmpty {
-                    healthTimeline = buckets
-                    publishSteps()
-                } else if flush {
-                    healthTimeline = []
-                    publishSteps()
-                }
+            // The same minute history powers phone-only mode and Health fallback.
+            if !healthTimeline.isEmpty {
+                healthTimeline = []
+                rebuildLiveDay()
             }
+            startPhoneShapeFetch()
         }
         guard StepSource.countsAll() == countAll else { return }
         if !usingSample {
@@ -746,6 +758,26 @@ final class WalkStore {
         flushToDisk()
         reloadWidget(force: true)
         scheduleWeeklyAverage(for: start)
+        reportDayBuilt()
+    }
+
+    /// What this phone ended up with after reading its sensors: the total, where it came from, and whether the line has a shape.
+    private func reportDayBuilt() {
+        guard !usingSample else {
+            Telemetry.shared.checkpoint("day_built", "sample day")
+            return
+        }
+        guard let day else {
+            Telemetry.shared.checkpoint("day_built", ok: false, "no day state=\(loadState)")
+            return
+        }
+        let points = day.points.count
+        let shaped = FriendStore.hasWalkShape(day)
+        let source = StepSource.countsAll() ? "all-devices" : "this-phone"
+        let detail = "steps=\(day.stats.steps) pts=\(points) shape=\(shaped ? "Y" : "N") src=\(source) "
+            + "health=\(stepClock.hasHealth) buckets=\(healthTimeline.count) spread=\(timelineHasSpread(healthTimeline)) "
+            + "phoneShape=\(phoneShape.count) avg=\(weeklyAverage.last?.steps ?? -1)"
+        Telemetry.shared.checkpoint("day_built", ok: shaped || day.stats.steps == 0, detail)
     }
 
     private func loadCachedWeeklyAverage(_ start: Date) {
@@ -926,6 +958,8 @@ enum StepRefresh {
         guard !running else { return }
         running = true
         defer { running = false }
+        // Health or the app asked for a step refresh. In the background, this is the wake that keeps friends current.
+        Telemetry.shared.checkpoint("step_refresh")
         if let storeRefresh {
             await storeRefresh()
             return
@@ -951,6 +985,9 @@ enum StepRefresh {
             }
         }
         guard steps > 0, StepGoal.possible(steps) else { return }
+        if WalkingLedger.qualifies(steps) {
+            RewardStore.shared.record([DaySteps(date: start, steps: steps)], goal: StepGoal.load())
+        }
         WidgetSnapshot.saveToday(dayStart: start, steps: steps, cumulative: cumulative)
         WidgetCenter.shared.reloadAllTimelines()
     }

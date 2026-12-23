@@ -117,7 +117,7 @@ final class HealthKitService {
 
     func stepTimeline(from start: Date, to end: Date) async -> [(date: Date, steps: Double)] {
         guard let type = HKQuantityType.quantityType(forIdentifier: .stepCount) else { return [] }
-        let interval = DateComponents(minute: 5)
+        let interval = DateComponents(minute: 1)
         let predicate = HKQuery.predicateForSamples(withStart: start, end: end, options: .strictStartDate)
 
         return await withCheckedContinuation { continuation in
@@ -132,7 +132,7 @@ final class HealthKitService {
                 var samples: [(date: Date, steps: Double)] = []
                 collection?.enumerateStatistics(from: start, to: end) { statistic, _ in
                     let value = statistic.sumQuantity()?.doubleValue(for: .count()) ?? 0
-                    samples.append((statistic.startDate, value))
+                    if statistic.startDate < end { samples.append((min(statistic.endDate, end), value)) }
                 }
                 continuation.resume(returning: samples)
             }

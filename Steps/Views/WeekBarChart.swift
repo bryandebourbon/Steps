@@ -9,7 +9,6 @@ struct FriendWeekMark: Identifiable {
 
 struct WeekBarChart: View {
     var days: [DaySteps]
-    var goal: Int
     var chartHeight: CGFloat = 180
     var selected: Date
     var friends: [FriendWeekMark] = []
@@ -117,8 +116,8 @@ struct WeekBarChart: View {
         GeometryReader { geo in
             let labelHeight: CGFloat = 22
             let maxBarHeight = max(8, geo.size.height - labelHeight)
-            let scale = ceiling(for: pageDays)
-            let goalY = maxBarHeight * (1 - CGFloat(Double(goal) / scale))
+            let counts = pageDays.flatMap { shares(for: $0).map(\.steps) }
+            let scale = StepChartScale(counts).ceiling
 
             ZStack(alignment: .topLeading) {
                 HStack(alignment: .bottom, spacing: 10) {
@@ -148,27 +147,24 @@ struct WeekBarChart: View {
                     }
                 }
                 .padding(.horizontal, 8)
-                .padding(.trailing, goal > 0 ? 18 : 0)
+                .padding(.trailing, 18)
 
-                if goal > 0 {
-                    Path { path in
-                        path.move(to: CGPoint(x: 8, y: goalY))
-                        path.addLine(to: CGPoint(x: geo.size.width - 4, y: goalY))
-                    }
-                    .stroke(
-                        Color.white.opacity(0.28),
-                        style: StrokeStyle(lineWidth: 1, lineCap: .round, dash: [3, 4])
-                    )
-                    Text(StepGoal.axisMark(goal))
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(Color.white.opacity(0.85))
-                        .shadow(color: .black.opacity(0.95), radius: 2, y: 0)
-                        .fixedSize()
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
-                        .padding(.trailing, 2)
-                        .offset(y: max(0, goalY - 6))
-                        .allowsHitTesting(false)
+                Path { path in
+                    path.move(to: CGPoint(x: 8, y: 0))
+                    path.addLine(to: CGPoint(x: geo.size.width - 4, y: 0))
                 }
+                .stroke(
+                    Color.white.opacity(0.28),
+                    style: StrokeStyle(lineWidth: 1, lineCap: .round, dash: [3, 4])
+                )
+                Text(StepGoal.axisMark(Int(scale)))
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(Color.white.opacity(0.85))
+                    .shadow(color: .black.opacity(0.95), radius: 2, y: 0)
+                    .fixedSize()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+                    .padding(.trailing, 2)
+                    .allowsHitTesting(false)
             }
             .contentShape(Rectangle())
             .gesture(
@@ -182,7 +178,7 @@ struct WeekBarChart: View {
                         }
                         guard hypot(dx, dy) < 16, !pageDays.isEmpty else { return }
                         let inset: CGFloat = 8
-                        let usable = max(1, width - inset * 2 - (goal > 0 ? 18 : 0))
+                        let usable = max(1, width - inset * 2 - (18))
                         let x = value.startLocation.x - inset
                         let index = min(max(Int((x / usable) * CGFloat(pageDays.count)), 0), pageDays.count - 1)
                         onSelect(Calendar.current.startOfDay(for: pageDays[index].date))
@@ -218,12 +214,6 @@ struct WeekBarChart: View {
             people.append((match.steps, Palette.friendColor(friend.colorIndex)))
         }
         return people
-    }
-
-    private func ceiling(for pageDays: [DaySteps]) -> Double {
-        let yours = pageDays.map(\.steps).filter(StepGoal.possible).max() ?? 0
-        let theirs = friends.flatMap(\.days).map(\.steps).filter(StepGoal.possible).max() ?? 0
-        return Double(max(goal, yours, theirs, 1))
     }
 
     private var accessibilityText: String {

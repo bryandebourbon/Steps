@@ -73,7 +73,7 @@ enum ChartHistory {
 }
 
 enum WeekSteps {
-    static let historyDays = 30
+    static let historyDays = 31 // Today plus 30 completed days.
 
     /// Today’s count, kept with the saved week so the widget can draw without asking Health again.
     static func rememberToday(_ steps: Int) {

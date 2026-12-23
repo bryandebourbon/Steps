@@ -2,8 +2,8 @@ import Foundation
 import UIKit
 import UserNotifications
 
-/// Local noon banner naming whoever is ahead. The clock lives on the phone, same as the morning reminder.
-/// The words are rewritten whenever today's steps change, so the banner matches the latest board.
+/// Local noon banner about who is out walking. Cooperative on purpose: no ranks, gaps, or “lead.”
+/// The clock lives on the phone, same as the morning reminder. The words rewrite as steps change.
 @MainActor
 enum NoonLead {
     static let id = "steps.lead.noon"
@@ -141,14 +141,38 @@ enum NoonLead {
         scheduledSignature = nil
     }
 
-    /// Noon still ahead today. After noon the alert is left alone so a late delivery can still show.
+    /// Next noon that has not started yet. After today's noon, that is tomorrow.
     private static func nextNoon(after now: Date, calendar: Calendar) -> Date? {
         var parts = calendar.dateComponents([.year, .month, .day], from: now)
         parts.hour = hour
         parts.minute = minute
         parts.second = 0
-        guard let noon = calendar.date(from: parts), noon > now else { return nil }
-        return noon
+        guard let noon = calendar.date(from: parts) else { return nil }
+        if noon > now { return noon }
+        return calendar.date(byAdding: .day, value: 1, to: noon)
+    }
+
+    /// Fires the noon note right away so the copy can be checked without waiting for 12:00.
+    /// Always returns the text that was sent, or nil only when notifications are blocked.
+    @discardableResult
+    static func previewNow(ask: Bool = true) async -> String? {
+        let center = UNUserNotificationCenter.current()
+        guard await WalkReminder.allowAlertsForPreview(center, ask: ask) else { return nil }
+        let board = racers(yourSteps: await resolvedSteps())
+        let copy = message(for: board) ?? Copy(
+            title: "Noon note",
+            body: FriendStore.shared.friends.isEmpty
+                ? "Add a friend to get a noon note."
+                : "No noon note for this board yet."
+        )
+        await WalkReminder.postPreview(
+            center,
+            id: "\(id).preview.\(Int(Date().timeIntervalSince1970))",
+            title: copy.title,
+            subtitle: nil,
+            body: copy.body
+        )
+        return "\(copy.title)\n\(copy.body)"
     }
 
     private static func resolvedSteps() async -> Int {
@@ -183,104 +207,44 @@ enum NoonLead {
         return board
     }
 
+    /// Shared totals and who’s out. No ranks, gaps, or “ahead.”
     private static func message(for board: [Racer]) -> Copy? {
         let friends = board.filter { !$0.isYou }
         guard !friends.isEmpty else { return nil }
-        let yourSteps = board.first(where: \.isYou)?.steps ?? 0
-        let top = board.map(\.steps).max() ?? 0
-        if top == 0 {
-            return Copy(title: "The noon lead is open", body: "Nobody has a step yet.")
+        let walking = board.filter { $0.steps > 0 }
+        if walking.isEmpty {
+            return Copy(title: "Noon walk", body: "Good time to step outside.")
         }
-        let leaders = board.filter { $0.steps == top }
-        if leaders.count > 1 {
-            return tie(leaders, steps: top, yourSteps: yourSteps, pool: board)
+        let you = board.first(where: \.isYou)
+        let yourSteps = you?.steps ?? 0
+        let friendsOut = walking.filter { !$0.isYou }
+        let total = walking.reduce(0) { $0 + $1.steps }
+        if friendsOut.isEmpty, yourSteps > 0 {
+            return Copy(title: "You're out walking", body: "\(stepText(yourSteps)) today.")
         }
-        guard let leader = leaders.first else { return nil }
-        if leader.isYou {
-            return youLead(yourSteps: yourSteps, board: board)
+        if yourSteps == 0, let only = friendsOut.sorted(by: nameOrder(board)).first, friendsOut.count == 1 {
+            let name = spokenName(only, pool: board)
+            return Copy(title: "\(name)'s out walking", body: "\(name) got a walk in this morning.")
         }
-        return friendLead(leader, yourSteps: yourSteps, board: board)
-    }
-
-    private static func youLead(yourSteps: Int, board: [Racer]) -> Copy {
-        let rivals = board.filter { !$0.isYou && $0.steps > 0 }
-        guard let nextSteps = rivals.map(\.steps).max(), nextSteps > 0,
-              let next = rivals.filter({ $0.steps == nextSteps }).sorted(by: nameOrder(board)).first else {
-            return Copy(title: "You have the noon lead", body: "\(stepText(yourSteps)). Nobody else has started.")
+        if yourSteps == 0, friendsOut.count > 1 {
+            let names = joined(friendsOut, pool: board)
+            return Copy(title: "Friends are out", body: "\(names) have been walking this morning.")
         }
-        let gap = yourSteps - next.steps
-        let rival = spokenName(next, pool: board)
-        if gap <= 250 {
-            return Copy(title: "You barely have the noon lead", body: "\(stepText(gap)) ahead of \(rival).")
-        }
-        if gap >= 2_000 {
-            return Copy(title: "You're way ahead at noon", body: "\(stepText(yourSteps)). \(rival) is \(stepText(gap)) back.")
-        }
-        return Copy(title: "You have the noon lead", body: "\(stepText(yourSteps)). \(rival) is \(stepText(gap)) behind.")
-    }
-
-    private static func friendLead(_ leader: Racer, yourSteps: Int, board: [Racer]) -> Copy {
-        let name = spokenName(leader, pool: board)
-        let gap = leader.steps - yourSteps
-        if yourSteps == 0 {
-            return Copy(title: "\(name) has the noon lead", body: "\(stepText(leader.steps)). You haven't started.")
-        }
-        let rank = place(ofYouIn: board)
-        if rank > 2 {
+        if friendsOut.count == 1, let friend = friendsOut.first {
+            let name = spokenName(friend, pool: board)
             return Copy(
-                title: "\(name) has the noon lead",
-                body: "\(stepText(leader.steps)). You're \(ordinal(rank)), \(stepText(gap)) behind."
+                title: "Walking together",
+                body: "You and \(name) have \(stepText(total)) today."
             )
         }
-        if gap <= 250 {
-            return Copy(title: "\(name) barely has the noon lead", body: "\(stepText(gap)) ahead of you.")
+        let names = joined(walking, pool: board)
+        if walking.count <= 3 {
+            return Copy(title: "The group is out", body: "\(stepText(total)) between \(names).")
         }
-        if gap >= 2_000 {
-            return Copy(title: "\(name) is way ahead at noon", body: "\(stepText(leader.steps)). You're \(stepText(gap)) back.")
-        }
-        return Copy(title: "\(name) has the noon lead", body: "\(stepText(leader.steps)). You're \(stepText(gap)) behind.")
-    }
-
-    private static func tie(_ leaders: [Racer], steps: Int, yourSteps: Int, pool: [Racer]) -> Copy {
-        let youTied = leaders.contains(where: \.isYou)
-        if leaders.count >= 4 {
-            if youTied {
-                return Copy(title: "Noon lead is tied", body: "You're in a \(leaders.count)-way tie at \(stepText(steps)).")
-            }
-            if yourSteps == 0 {
-                return Copy(title: "Noon lead is tied", body: "\(leaders.count) friends are even at \(stepText(steps)). You haven't started.")
-            }
-            return Copy(
-                title: "Noon lead is tied",
-                body: "\(leaders.count) friends are even at \(stepText(steps)). You're \(stepText(steps - yourSteps)) behind."
-            )
-        }
-        let names = joined(leaders, pool: pool)
-        if youTied {
-            return Copy(title: "Noon lead is tied", body: "\(names) are even at \(stepText(steps)).")
-        }
-        if yourSteps == 0 {
-            return Copy(title: "\(names) are tied at noon", body: "\(stepText(steps)). You haven't started.")
-        }
-        return Copy(title: "\(names) are tied at noon", body: "\(stepText(steps)). You're \(stepText(steps - yourSteps)) behind.")
-    }
-
-    private static func place(ofYouIn board: [Racer]) -> Int {
-        let sorted = board.sorted { lhs, rhs in
-            if lhs.steps != rhs.steps { return lhs.steps > rhs.steps }
-            if lhs.isYou != rhs.isYou { return lhs.isYou }
-            return lhs.name < rhs.name
-        }
-        return (sorted.firstIndex(where: \.isYou) ?? 0) + 1
-    }
-
-    private static func ordinal(_ rank: Int) -> String {
-        switch rank {
-        case 1: return "1st"
-        case 2: return "2nd"
-        case 3: return "3rd"
-        default: return "\(rank)th"
-        }
+        return Copy(
+            title: "The group is out",
+            body: "\(stepText(total)) between you and \(friendsOut.count) friends."
+        )
     }
 
     private static func joined(_ people: [Racer], pool: [Racer]) -> String {
@@ -289,7 +253,7 @@ enum NoonLead {
             return spokenName(lhs, pool: pool).localizedCaseInsensitiveCompare(spokenName(rhs, pool: pool)) == .orderedAscending
         }.map { $0.isYou ? "You" : spokenName($0, pool: pool) }
         switch names.count {
-        case 0: return "Everyone"
+        case 0: return "everyone"
         case 1: return names[0]
         case 2: return "\(names[0]) and \(names[1])"
         default:

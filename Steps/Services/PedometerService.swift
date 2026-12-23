@@ -107,40 +107,41 @@ final class PedometerService {
         }
     }
 
-    /// Cumulative steps at each mark. Used when Health has no intraday breakdown, so the chart is not one vertical jump.
-    func cumulativeSteps(from start: Date, to end: Date, every seconds: TimeInterval) async -> [(date: Date, steps: Int)] {
-        guard Self.isAvailable, end > start, seconds >= 60 else { return [] }
-        var marks: [(date: Date, steps: Int)] = [(start, 0)]
-        var cursor = start.addingTimeInterval(seconds)
-        var previous = 0
-        while cursor < end.addingTimeInterval(-30) {
-            let steps = await query(from: start, to: cursor)?.steps ?? previous
-            let value = max(steps, previous)
-            marks.append((cursor, value))
-            previous = value
-            cursor = cursor.addingTimeInterval(seconds)
+    // Share completed minute boundaries between the live view and week history.
+    // Keep the cache in memory only. Recheck the recent tail for late motion updates.
+    private static var minutes: [Date: [Int: Int]] = [:]
+    private static var pending: [Date: Task<[(date: Date, steps: Int)], Never>] = [:]
+
+    func cumulativeSteps(from start: Date, to end: Date) async -> [(date: Date, steps: Int)] {
+        guard Self.isAvailable, end > start else { return [] }
+        if let task = Self.pending[start] { return await task.value }
+        let task = Task { @MainActor in
+            let now = Date()
+            Self.minutes = Self.minutes.filter { now.timeIntervalSince($0.key) < 8 * 86400 }
+            let cache = Self.minutes[start] ?? [:]
+            let marks = await MinuteHistory.read(from: start, to: end, cached: cache) { date in
+                await self.query(from: start, to: date)?.steps
+            }
+            if !marks.isEmpty {
+                var completed = [Int: Int]()
+                for mark in marks where now.timeIntervalSince(mark.date) >= 300 {
+                    let elapsed = Int(mark.date.timeIntervalSince(start))
+                    if elapsed.isMultiple(of: 60) && mark.date < end {
+                        completed[elapsed / 60] = mark.steps
+                    }
+                }
+                Self.minutes[start] = completed
+            }
+            return marks
         }
-        if let last = await query(from: start, to: end)?.steps {
-            marks.append((end, max(last, previous)))
-        }
-        return marks
+        Self.pending[start] = task
+        defer { Self.pending[start] = nil }
+        return await task.value
     }
 
-    /// Steps sensed by this phone only, in 15-minute slices. HealthKit totals include every phone on the iCloud account.
     func stepBuckets(from start: Date, to end: Date) async -> [(date: Date, steps: Double)] {
-        let width: TimeInterval = 15 * 60
-        var cursor = start
-        var previous = 0
-        var samples: [(date: Date, steps: Double)] = []
-        while cursor < end {
-            let sliceEnd = min(cursor.addingTimeInterval(width), end)
-            let cumulative = await query(from: start, to: sliceEnd)?.steps ?? previous
-            let delta = max(0, cumulative - previous)
-            samples.append((date: sliceEnd, steps: Double(delta)))
-            previous = cumulative
-            cursor = sliceEnd
-        }
-        return samples
+        let marks = await cumulativeSteps(from: start, to: end)
+        return zip(marks, marks.dropFirst()).map { ($1.date, Double($1.steps - $0.steps)) }
     }
 
     func startUpdates(from start: Date? = nil, handler: @escaping (LiveTotals) -> Void) {
@@ -281,5 +282,43 @@ final class FirstResume: @unchecked Sendable {
         if shouldRun { done = true }
         lock.unlock()
         if shouldRun { body() }
+    }
+}
+
+/// A cumulative count that is unchanged at both ends cannot have steps in between.
+/// Query the midpoint only for ranges with motion, down to one-minute boundaries.
+enum MinuteHistory {
+    @MainActor
+    static func read(from start: Date, to end: Date, cached: [Int: Int],
+                     query: (Date) async -> Int?) async -> [(date: Date, steps: Int)] {
+        let duration = end.timeIntervalSince(start)
+        guard duration > 0, duration <= 26 * 3600, let total = await query(end),
+              StepGoal.possible(total) else { return [] }
+        let last = Int(ceil(duration / 60))
+        var counts = Array(repeating: 0, count: last + 1)
+        counts[last] = total
+        var ranges = [(0, last)]
+        while let (lo, hi) = ranges.popLast() {
+            guard !Task.isCancelled else { return [] }
+            if hi - lo <= 1 { continue }
+            if counts[lo] == counts[hi] {
+                for i in (lo + 1)..<hi { counts[i] = counts[lo] }
+                continue
+            }
+            let mid = (lo + hi) / 2
+            let bounds = counts[lo]...counts[hi]
+            if let value = cached[mid], bounds.contains(value) {
+                counts[mid] = value
+            } else {
+                let date = start.addingTimeInterval(Double(mid * 60))
+                guard let value = await query(date), StepGoal.possible(value) else { return [] }
+                counts[mid] = min(max(value, counts[lo]), counts[hi])
+            }
+            ranges.append((lo, mid))
+            ranges.append((mid, hi))
+        }
+        return counts.indices.map { i in
+            (i == last ? end : start.addingTimeInterval(Double(i * 60)), counts[i])
+        }
     }
 }

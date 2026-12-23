@@ -65,6 +65,62 @@ enum WalkReminder {
         await refresh(ask: enabled)
     }
 
+    /// Fires one morning note right away so the weather line can be checked without waiting for 9:00.
+    /// Returns the body that was sent, or nil only when notifications are blocked.
+    @discardableResult
+    static func previewNow(ask: Bool = true) async -> String? {
+        let center = UNUserNotificationCenter.current()
+        guard await allowAlertsForPreview(center, ask: ask) else { return nil }
+        let today = Calendar.current.startOfDay(for: Date())
+        // Wait for the real forecast. A short cutoff was what made every Try send the plain line.
+        let advice = await WalkForecast.adviceByDay(prompt: ask)
+        let body = advice[WalkForecast.dayKey(today)] ?? plainBody
+        UserDefaults.standard.set(body, forKey: previewKey)
+        await postPreview(
+            center,
+            id: "\(id).preview.\(Int(Date().timeIntervalSince1970))",
+            title: "Time for a walk",
+            subtitle: body == plainBody ? nil : "\u{F8FF} Weather",
+            body: body
+        )
+        return body
+    }
+
+    static func allowAlertsForPreview(_ center: UNUserNotificationCenter, ask: Bool) async -> Bool {
+        let settings = await center.notificationSettings()
+        switch settings.authorizationStatus {
+        case .notDetermined:
+            guard ask else { return false }
+            let granted = (try? await center.requestAuthorization(options: [.alert, .sound, .badge])) ?? false
+            if granted { UIApplication.shared.registerForRemoteNotifications() }
+            return granted
+        case .authorized, .provisional, .ephemeral:
+            return true
+        case .denied:
+            return false
+        @unknown default:
+            return false
+        }
+    }
+
+    static func postPreview(
+        _ center: UNUserNotificationCenter,
+        id: String,
+        title: String,
+        subtitle: String?,
+        body: String
+    ) async {
+        let content = UNMutableNotificationContent()
+        content.title = title
+        if let subtitle { content.subtitle = subtitle }
+        content.body = body
+        content.sound = .default
+        // A tiny delay lets the sheet finish its tap before the banner lands.
+        let trigger = UNTimeIntervalNotificationTrigger(timeInterval: 0.5, repeats: false)
+        let request = UNNotificationRequest(identifier: id, content: content, trigger: trigger)
+        try? await center.add(request)
+    }
+
     static func isSystemDenied() async -> Bool {
         let status = await UNUserNotificationCenter.current().notificationSettings().authorizationStatus
         return status == .denied

@@ -6,18 +6,27 @@ import CoreHaptics
 struct ProgressChartView: View {
     let day: WalkDay
     let scrubDate: Date?
+    var weather: WalkForecast.ChartConditions?
+    var weatherDays: [DaySteps]?
+    var onWeatherDay: (Date) -> Void = { _ in }
+    var weatherRefreshFailed = false
+    var onWeatherRetry: () -> Void = {}
     var celebrating: Bool = false
     var showCongratulations: Bool = false
     var burstID: Int = 0
     var friends: [FriendCurve] = []
-    var goal: Int = 20_000
     var userName: String = ""
     var userPhoto: UIImage? = nil
     var portraits: [String: UIImage] = [:]
     var onBegin: (Date) -> Void
     var onChange: (Date) -> Void
     var onEnd: () -> Void
-    var onNudge: (String) async -> Bool = { _ in false }
+    var received = ReceivedReactions()
+    private var myBadges: ReactionBadges { received.badges }
+    @State private var showingSenders: FriendReaction?
+    var sentBadges: (String) -> ReactionBadges = { _ in .init() }
+    var availableReaction: (String) -> FriendReaction? = { _ in nil }
+    var onReaction: (String, FriendReaction) async -> Bool = { _, _ in false }
     var onHoldYou: () -> Void = {}
 
     @State private var lastTickIndex: Int?
@@ -25,8 +34,15 @@ struct ProgressChartView: View {
     @State private var banner: TenKBannerPlacement?
     @State private var selectedPerson: String?
     @State private var selectionDismiss: Task<Void, Never>?
-    @State private var nudgeLabel = "Push and hold to nudge"
+    private struct Recipient {
+        let id: String
+        let name: String
+    }
+    @State private var recipient: Recipient?
+    private var choosingReaction: Bool { recipient != nil }
+    @State private var reactionStatus: String?
     @State private var nudgeBusy = false
+    @AppStorage(ChartInterval.key) private var intervalMinutes = 1
     @AppStorage("steps.chart.portraitDiameter") private var portraitDiameter = 40
     @AppStorage("steps.chart.lineWidth") private var lineWidth = 5.0
     @AppStorage("steps.chart.dashThickness") private var dashThickness = 2.0
@@ -46,15 +62,16 @@ struct ProgressChartView: View {
     private var shownFriends: [FriendCurve] {
         friends.map { friend in
             var copy = friend
-        let capped = friend.samples.filter { $0.steps <= StepGoal.maxInOneDay }
-        copy.samples = drawableSamples(capped)
-        return copy
+            let capped = friend.samples.filter { StepGoal.possible($0.steps) }
+            copy.samples = ChartInterval.plot(drawableSamples(capped), start: day.startOfDay,
+                                             minutes: intervalMinutes, date: { $0.date }, steps: { $0.steps })
+            return copy
         }
     }
 
     /// A curve that is zero until one jump draws as a vertical line. Keep the total, drop the spike.
     private func drawableSamples(_ samples: [FriendSample]) -> [FriendSample] {
-        guard let last = samples.last, last.steps > 0 else { return [] }
+        guard let last = samples.last else { return [] }
         let earlier = samples.dropLast().map(\.steps).max() ?? 0
         guard earlier > last.steps / 10 else { return [last] }
         return samples
@@ -62,6 +79,18 @@ struct ProgressChartView: View {
 
     private var portraitSize: CGFloat { CGFloat(portraitDiameter) }
     private var plotLineWidth: CGFloat { CGFloat(lineWidth) }
+
+    // Keep the time domain fixed while scrubbing and include newer friend readings.
+    private var chartEnd: Date {
+        guard !day.points.isEmpty else { return day.endOfDay }
+        let start = day.startOfDay
+        let latest = max(day.points.last?.date ?? start, friends.compactMap { $0.samples.last?.date }.max() ?? start)
+        return min(day.endOfDay, max(start.addingTimeInterval(1), latest))
+    }
+
+    private var portraitRoom: CGFloat {
+        PortraitPlacement.span + (portraitSize + max(2, photoBorder)) * 1.5 + 4
+    }
 
     private var focus: TrackPoint? {
         if let scrubDate {
@@ -88,65 +117,49 @@ struct ProgressChartView: View {
             last.steps = day.stats.steps
             collapsed[collapsed.count - 1] = last
         }
-        return collapsed
-    }
-
-    private var averageAtFocus: Int {
-        guard let focus else { return day.average.last?.steps ?? 0 }
-        return day.averageSteps(at: focus.date)
-    }
-
-    private func shortName(_ name: String) -> String {
-        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.count > 7 else { return trimmed }
-        return String(trimmed.prefix(7))
-    }
-
-    private var comparison: (text: String, isBehind: Bool) {
-        Formatters.percentVsAverage(
-            actual: {
-                let steps = focus?.cumulativeSteps ?? day.stats.steps
-                return StepGoal.possible(steps) ? steps : 0
-            }(),
-            average: averageAtFocus
-        )
+        if let last = collapsed.last, last.date < chartEnd {
+            collapsed.append((date: chartEnd, steps: last.steps))
+        }
+        return ChartInterval.plot(collapsed, start: day.startOfDay,
+                                  minutes: intervalMinutes, date: { $0.date }, steps: { $0.steps })
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            FlowRow(spacing: 12, lineSpacing: 6) {
-                HStack(spacing: 8) {
-                    Image(systemName: comparison.isBehind ? "arrow.down.circle.fill" : "arrow.up.circle.fill")
-                        .font(.system(size: 16, weight: .bold))
-                    Text(comparison.text)
-                        .font(.system(size: 16, weight: .bold))
-                        .lineLimit(1)
-                }
-                .foregroundStyle(comparison.isBehind ? Palette.behind : Palette.ahead)
-
-                ForEach(shownFriends) { friend in
-                    let selected = selectedPerson == friend.id
-                    HStack(alignment: .firstTextBaseline, spacing: selected ? 0 : 5) {
-                        if !selected {
-                            Circle()
-                                .fill(Palette.friendColor(friend.colorIndex))
-                                .frame(width: 7, height: 7)
-                                .alignmentGuide(.firstTextBaseline) { $0.height * 0.8 }
+        VStack(alignment: .leading, spacing: 4) {
+            if let weatherDays {
+                if let weather, case .loaded = weather {
+                    WeatherHistoryButton(days: weatherDays, select: onWeatherDay) {
+                        HStack(spacing: 6) {
+                            weatherSummary(weather)
+                            TodaySummaryRow.chevron
                         }
-                        Text("\(shortName(friend.name)) \(Formatters.steps(friend.steps))")
-                            .font(.system(size: 16, weight: .bold))
-                            .foregroundStyle(selected ? Color.black : Palette.friendColor(friend.colorIndex))
-                            .lineLimit(1)
-                            .padding(.horizontal, selected ? 8 : 0)
-                            .padding(.vertical, selected ? 2 : 0)
-                            .background {
-                                if selected {
-                                    Capsule().fill(Palette.friendColor(friend.colorIndex))
-                                }
-                            }
+                        .frame(maxWidth: .infinity, minHeight: TodaySummaryRow.height, alignment: .leading)
                     }
-                    .animation(.spring(response: 0.32, dampingFraction: 0.78), value: selected)
+                } else if let weather {
+                    HStack {
+                        weatherSummary(weather)
+                        Spacer()
+                        WeatherHistoryButton(days: weatherDays, select: onWeatherDay) {
+                            Image(systemName: "chart.bar")
+                                .frame(width: 44, height: TodaySummaryRow.height)
+                                .accessibilityLabel("Weather history")
+                        }
+                    }
+                } else {
+                    let condition = StationHistory.shared.journal[WalkForecast.dayKey(day.date)]
+                    WeatherHistoryButton(days: weatherDays, select: onWeatherDay) {
+                        HStack(spacing: 6) {
+                            Label(condition?.label ?? "Weather history", systemImage: condition?.symbol ?? "cloud")
+                            Spacer(minLength: 0)
+                            TodaySummaryRow.chevron
+                        }
+                        .labelStyle(TodaySummaryRow.WeatherLabel())
+                        .font(TodaySummaryRow.font)
+                        .frame(maxWidth: .infinity, minHeight: TodaySummaryRow.height, alignment: .leading)
+                    }
                 }
+            } else if let weather {
+                weatherSummary(weather)
             }
 
             chart
@@ -158,6 +171,13 @@ struct ProgressChartView: View {
         .coordinateSpace(name: "progressChart")
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(Color.black)
+        .sheet(item: $showingSenders) { type in
+            ReactionSenderList(type: type, senders: type == .nudge ? received.nudges : received.congrats,
+                               friends: friends, portraits: portraits)
+        }
+        .onChange(of: choosingReaction) { _, showing in
+            if !showing && !nudgeBusy { scheduleSelectionDismiss() }
+        }
         .onPreferenceChange(TenKBannerKey.self) { banner = $0 }
         .overlay {
             GeometryReader { geo in
@@ -175,8 +195,117 @@ struct ProgressChartView: View {
         }
     }
 
+    private func weatherSummary(_ weather: WalkForecast.ChartConditions) -> some View {
+        FlowRow(spacing: 8, lineSpacing: 4) {
+            switch weather {
+            case .loading:
+                Label("Loading weather…", systemImage: "cloud")
+            case .locationNeeded:
+                Button("Enable location for weather", systemImage: "location", action: onWeatherRetry)
+            case .locationDenied:
+                if let settings = URL(string: UIApplication.openSettingsURLString) {
+                    Link(destination: settings) {
+                        Label("Allow location in Settings", systemImage: "location.slash")
+                    }
+                }
+            case .unavailable:
+                Button("Weather unavailable · Retry", systemImage: "arrow.clockwise", action: onWeatherRetry)
+            case .loaded:
+                if weatherBands.isEmpty {
+                    Label("No rain, snow, or high UV today", systemImage: "cloud.sun")
+                }
+                ForEach(weatherBands, id: \.kind) { band in
+                    Label(band.kind.label, systemImage: "rectangle.fill")
+                        .foregroundStyle(band.kind.color)
+                }
+                if weatherRefreshFailed { Text("Refresh failed · showing saved forecast") }
+            }
+        }
+        .font(TodaySummaryRow.font)
+        .labelStyle(TodaySummaryRow.WeatherLabel())
+    }
+
+    private var weatherBands: [(kind: WalkForecast.ChartWeather, intervals: [Range<Date>])] {
+        if weatherDays != nil, !Calendar.current.isDateInToday(day.date),
+           let saved = StationHistory.shared.journal[WalkForecast.dayKey(day.date)] {
+            return WalkForecast.ChartWeather.allCases.compactMap { kind in
+                let ranges = saved.windows.filter { $0.kind == kind && $0.start < $0.end }
+                    .map { $0.start..<$0.end }
+                return ranges.isEmpty ? nil : (kind, ranges)
+            }
+        }
+        guard case let .loaded(weatherHours) = weather, day.startOfDay < day.endOfDay else { return [] }
+        let bounds = day.startOfDay..<day.endOfDay
+        return WalkForecast.ChartWeather.allCases.compactMap { kind in
+            let intervals = kind.intervals(in: weatherHours, day: bounds)
+            return intervals.isEmpty ? nil : (kind, intervals)
+        }
+    }
+
+    // The summary still uses the full forecast. Only draw elapsed time on the chart.
+    private var plottedWeather: [(kind: WalkForecast.ChartWeather, intervals: [Range<Date>])] {
+        let bounds = day.startOfDay..<chartEnd
+        return weatherBands.map { band in
+            (band.kind, band.intervals.map { $0.clamped(to: bounds) }.filter { !$0.isEmpty })
+        }
+    }
+
+    private func rainTimes(proxy: ChartProxy, plot: CGRect) -> some View {
+        let intervals = weatherBands.first { $0.kind == .rain }?.intervals ?? []
+        let font = UIFont.monospacedDigitSystemFont(ofSize: 11, weight: .semibold)
+        var rowEnds: [CGFloat] = []
+        let labels = intervals.compactMap { interval -> (Date, String, CGFloat, CGFloat)? in
+            guard interval.lowerBound < chartEnd, let start = proxy.position(forX: interval.lowerBound),
+                  let end = proxy.position(forX: min(chartEnd, interval.upperBound)) else { return nil }
+            func time(_ date: Date) -> String {
+                if date == day.endOfDay { return "midnight" }
+                return date.formatted(date: .omitted, time: .shortened)
+            }
+            let label = "\(time(interval.lowerBound))–\(time(interval.upperBound))"
+            let width = ceil((label as NSString).size(withAttributes: [.font: font]).width) + 8
+            let left = min(max(0, (start + end - width) / 2), max(0, plot.width - portraitRoom - width))
+            let row = rowEnds.firstIndex { $0 + 4 <= left } ?? rowEnds.count
+            if row == rowEnds.count { rowEnds.append(0) }
+            rowEnds[row] = left + width
+            return (interval.lowerBound, label, plot.minX + left + width / 2, plot.minY + 13 + CGFloat(row) * 20)
+        }
+        return ForEach(labels, id: \.0) { item in
+            Text(verbatim: item.1)
+                .font(Font(font))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 4)
+                .padding(.vertical, 2)
+                .background(.black.opacity(0.65), in: RoundedRectangle(cornerRadius: 4))
+                .fixedSize()
+                .position(x: item.2, y: item.3)
+        }
+    }
+
     private var chart: some View {
-        Chart {
+        let counts = [day.stats.steps] + day.points.map(\.cumulativeSteps) + friends.flatMap { $0.samples.map(\.steps) }
+        let scale = StepChartScale(counts)
+        let end = chartEnd
+        var average = day.average.filter { $0.date < end }
+        if !day.average.isEmpty {
+            average.append(AverageSample(id: -1, date: end, steps: day.averageSteps(at: end)))
+        }
+        return Chart {
+            ForEach(plottedWeather, id: \.kind) { band in
+                ForEach(band.intervals, id: \.lowerBound) { interval in
+                    RectangleMark(
+                        xStart: .value("Weather starts", interval.lowerBound),
+                        xEnd: .value("Weather ends", interval.upperBound),
+                        yStart: .value("Band bottom", band.kind == .highUV ? scale.ceiling * 9 / 10 : 0),
+                        yEnd: .value("Band top", scale.ceiling)
+                    )
+                    .foregroundStyle(band.kind.color.opacity(band.kind == .highUV ? 0.45 : 0.24))
+                    .accessibilityLabel(band.kind.label)
+                    .accessibilityValue(
+                        "\(interval.lowerBound.formatted(date: .omitted, time: .shortened)) to \(interval.upperBound.formatted(date: .omitted, time: .shortened))"
+                    )
+                }
+            }
+
             ForEach(shownFriends) { friend in
                 ForEach(friend.samples) { sample in
                     LineMark(
@@ -190,7 +319,7 @@ struct ProgressChartView: View {
                 }
             }
 
-            ForEach(day.average) { sample in
+            ForEach(average) { sample in
                 LineMark(
                     x: .value("Time", sample.date),
                     y: .value("Average steps", sample.steps),
@@ -202,7 +331,7 @@ struct ProgressChartView: View {
             }
 
             if let focus {
-                let markDate = scrubDate == nil ? (yourSamples.last?.date ?? focus.date) : focus.date
+                let markDate = scrubDate == nil ? end : focus.date
                 let markSteps = scrubDate == nil ? (yourSamples.last?.steps ?? focus.cumulativeSteps) : focus.cumulativeSteps
                 RuleMark(x: .value("Scrub", markDate))
                     .foregroundStyle(Color.white.opacity(0.55))
@@ -216,19 +345,20 @@ struct ProgressChartView: View {
                 .symbolSize(48)
 
                 PointMark(
-                    x: .value("Time", focus.date),
-                    y: .value("Average", averageAtFocus)
+                    x: .value("Time", markDate),
+                    y: .value("Average", day.averageSteps(at: markDate))
                 )
                 .foregroundStyle(Palette.average)
                 .symbolSize(36)
             }
         }
-        .chartXScale(domain: day.startOfDay...day.endOfDay)
-        .chartYScale(domain: 0...goalCeiling)
+        .chartXScale(domain: day.startOfDay...end,
+                     range: .plotDimension(startPadding: 0, endPadding: portraitRoom))
+        .chartYScale(domain: 0...scale.ceiling)
         .chartXAxis(.hidden)
         .chartYAxis {
-            AxisMarks(position: .trailing, values: goalMarks) { value in
-                if value.as(Int.self) == goal {
+            AxisMarks(position: .trailing, values: scale.marks) { value in
+                if value.as(Int.self) == scale.top {
                     AxisGridLine(stroke: StrokeStyle(lineWidth: 0.6, dash: [4, 4]))
                         .foregroundStyle(Color.white.opacity(0.2))
                 }
@@ -243,7 +373,7 @@ struct ProgressChartView: View {
         }
         .chartLegend(.hidden)
         .chartForegroundStyleScale([
-            "Today": Color.white,
+            "Today": Palette.actual,
             "Average": Color.white.opacity(0.32),
             "Friend-0": Palette.friendColor(0),
             "Friend-1": Palette.friendColor(1),
@@ -252,7 +382,7 @@ struct ProgressChartView: View {
             "Friend-4": Palette.friendColor(4)
         ])
         .chartPlotStyle { plot in
-            plot.background(Color.clear)
+            plot.background(Color.clear).clipped()
         }
         .overlay(alignment: .topLeading) {
             if let focus, scrubDate != nil {
@@ -273,12 +403,12 @@ struct ProgressChartView: View {
                     ScrubSurface(
                 haptics: haptics,
                 onPress: { x in
-                    guard !day.points.isEmpty, let date = proxy.value(atX: x, as: Date.self) else { return }
+                    guard !day.points.isEmpty, let date = proxy.value(atX: min(x, proxy.position(forX: end) ?? x), as: Date.self) else { return }
                     lastTickIndex = day.point(nearestTo: date)?.id
                     onBegin(date)
                 },
                 onMove: { x in
-                    guard !day.points.isEmpty, let date = proxy.value(atX: x, as: Date.self) else { return false }
+                    guard !day.points.isEmpty, let date = proxy.value(atX: min(x, proxy.position(forX: end) ?? x), as: Date.self) else { return false }
                     onChange(date)
                     guard let point = day.point(nearestTo: date) else { return false }
                     if lastTickIndex != point.id {
@@ -294,6 +424,9 @@ struct ProgressChartView: View {
                 onTap: clearSelection
                     )
                     if let plotAnchor = proxy.plotFrame {
+                        rainTimes(proxy: proxy, plot: geo[plotAnchor])
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
                         personMarks(proxy: proxy, plot: geo[plotAnchor], canvas: geo.size)
                     }
                 }
@@ -354,7 +487,7 @@ struct ProgressChartView: View {
         var cursor = origin
         for sample in ordered.dropFirst() {
             guard let spot = proxy.position(for: (x: sample.date, y: sample.steps)) else { continue }
-            if abs(spot.x - cursor.x) > 0.5 {
+            if spot.x != cursor.x {
                 spots.append(CGPoint(x: spot.x, y: cursor.y))
             }
             spots.append(spot)
@@ -385,36 +518,29 @@ struct ProgressChartView: View {
                 }
                 if let photo = portraits[friend.id] {
                     selectableMark(
+                        canvasWidth: canvas.width,
                         id: friend.id,
                         name: friend.name,
                         steps: sample.steps,
                         color: color,
                         selected: selected,
                         canNudge: true,
-                        x: PlotPortraitRow.centerX(
-                            pointX: x,
-                            diameter: portraitSize,
-                            dayEnd: plot.maxX,
-                            borderWidth: photoBorder,
-                            selected: selected
-                        ),
+                        x: x,
                         y: y,
-                        stepsLift: PlotPortraitRow.stepsLift(diameter: portraitSize),
-                        nudgeDrop: PlotPortraitRow.nudgeDrop(diameter: portraitSize),
-                        scalesSelection: false
+                        isAvatar: true
                     ) {
-                        PlotPortraitRow(
+                        PlotPortrait(
                             image: photo,
                             color: color,
                             diameter: portraitSize,
-                            borderWidth: photoBorder,
-                            selected: selected
+                            borderWidth: photoBorder
                         )
                     }
                     .animation(.spring(response: 0.28, dampingFraction: 0.82), value: portraitDiameter)
                 } else {
                     let placed = FriendPlotLabel.placement(name: friend.name, fontSize: 12, x: x, plot: plot)
                     selectableMark(
+                        canvasWidth: canvas.width,
                         id: friend.id,
                         name: friend.name,
                         steps: sample.steps,
@@ -443,37 +569,43 @@ struct ProgressChartView: View {
             let name = userName.isEmpty ? "You" : userName
             if let userPhoto {
                 selectableMark(
+                    canvasWidth: canvas.width,
                     id: youID,
                     name: name,
                     steps: point.steps,
                     color: .white,
                     selected: selected,
                     canNudge: false,
-                    x: PlotPortraitRow.centerX(
-                        pointX: x,
-                        diameter: portraitSize,
-                        dayEnd: plot.maxX,
-                        borderWidth: photoBorder,
-                        selected: selected
-                    ),
+                    x: x,
                     y: y,
-                    stepsLift: PlotPortraitRow.stepsLift(diameter: portraitSize),
-                    nudgeDrop: PlotPortraitRow.nudgeDrop(diameter: portraitSize),
-                    scalesSelection: false,
+                    isAvatar: true,
                     onAccount: onHoldYou
                 ) {
-                    PlotPortraitRow(
+                    PlotPortrait(
                         image: userPhoto,
-                        color: .white,
+                        color: RewardStore.shared.equipped.contains(.halo) ? .yellow : .white,
                         diameter: portraitSize,
-                        borderWidth: photoBorder,
-                        selected: selected
+                        borderWidth: RewardStore.shared.equipped.contains(.halo) ? max(2, photoBorder) : photoBorder
                     )
                 }
                 .animation(.spring(response: 0.28, dampingFraction: 0.82), value: portraitDiameter)
+            } else if RewardStore.shared.equipped.contains(.halo) || myBadges != ReactionBadges() {
+                let ring: Color = RewardStore.shared.equipped.contains(.halo) ? .yellow : .white
+                selectableMark(
+                    canvasWidth: canvas.width,
+                    id: youID, name: name, steps: point.steps, color: ring, selected: selected,
+                    canNudge: false,
+                    x: x,
+                    y: y, isAvatar: true, onAccount: onHoldYou
+                ) {
+                    FaceAvatar(image: nil, name: name, size: portraitSize)
+                        .background(.black, in: Circle())
+                        .overlay(Circle().stroke(ring, lineWidth: max(2, photoBorder)))
+                }
             } else if !userName.isEmpty {
                 let placed = FriendPlotLabel.placement(name: userName, fontSize: 12, x: x, plot: plot)
                 selectableMark(
+                    canvasWidth: canvas.width,
                     id: youID,
                     name: name,
                     steps: point.steps,
@@ -500,47 +632,65 @@ struct ProgressChartView: View {
     }
 
     private func selectableMark<Mark: View>(
+        canvasWidth: CGFloat,
         id: String,
         name: String,
         steps: Int,
         color: Color,
         selected: Bool,
         canNudge: Bool,
-        x: CGFloat,
+        x pointX: CGFloat,
         y: CGFloat,
-        accessoryOffset: CGFloat = 0,
-        stepsLift: CGFloat = 38,
-        nudgeDrop: CGFloat = 46,
-        scalesSelection: Bool = true,
+        isAvatar: Bool = false,
         onAccount: (() -> Void)? = nil,
         @ViewBuilder mark: @escaping () -> Mark
     ) -> some View {
-        SelectablePlotMark(
+        let badges = id == youID ? myBadges : sentBadges(id)
+        let border = id == youID && (userPhoto == nil || RewardStore.shared.equipped.contains(.halo))
+            ? max(2, photoBorder) : photoBorder
+        let placement = PortraitPlacement(point: pointX, diameter: portraitSize,
+                                          border: border, selected: selected)
+        let x = isAvatar ? placement.center : pointX
+        let radius = isAvatar ? (portraitSize + border) * 0.75 : 16
+        return SelectablePlotMark(
             name: name,
             steps: steps,
             color: color,
             selected: selected,
-            nudgeTitle: canNudge ? nudgeLabel : nil,
+            badges: badges,
+            showSenders: id == youID ? { showingSenders = $0 } : nil,
+            canReact: canNudge && !choosingReaction,
             nudgeDisabled: nudgeBusy,
-            accessoryOffset: accessoryOffset,
-            stepsLift: stepsLift,
-            nudgeDrop: nudgeDrop,
-            scalesSelection: scalesSelection,
             onAccount: onAccount,
             onSelect: { toggleSelection(id) },
-            onHold: {
-                if selectedPerson != id {
-                    selectedPerson = id
-                    nudgeLabel = "Push and hold to nudge"
-                    nudgeBusy = false
-                }
-                sendNudge(to: id)
-                scheduleSelectionDismiss()
-            },
+            onHold: { chooseReaction(id: id, name: name) },
             mark: mark
         )
+        .background {
+            if isAvatar {
+                Capsule()
+                    .fill(color)
+                    .frame(width: PortraitPlacement.dashWidth, height: dashThickness)
+                    .offset(x: placement.dashOffset)
+                    .allowsHitTesting(false)
+            }
+        }
+        .overlay {
+            if selected && !choosingReaction {
+                StepCallout(name: name, steps: steps, color: color, status: reactionStatus,
+                            anchor: CGPoint(x: x, y: y), canvasWidth: canvasWidth,
+                            radius: radius, badges: badges)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+        }
+        // Anchor before position expands the layout to the entire chart. The
+        // selected portrait scales visually, so include its ring in the bounds.
+        .padding(selected && isAvatar && canNudge
+                 ? max(0, radius - portraitSize / 2 - 6) : 0)
+        .modifier(reactionMenu(for: id))
         .position(x: x, y: y)
-        .zIndex(id == youID ? 3 : (selected ? 5 : 1))
+        .zIndex(selected ? 5 : (id == youID ? 3 : 1))
     }
 
     /// A step line in the overlay, so a selected person can paint over the other lines and photos.
@@ -588,8 +738,7 @@ struct ProgressChartView: View {
             clearSelection()
         } else {
             selectedPerson = id
-            nudgeLabel = "Push and hold to nudge"
-            nudgeBusy = false
+            reactionStatus = nil
             scheduleSelectionDismiss()
         }
     }
@@ -610,15 +759,56 @@ struct ProgressChartView: View {
         }
     }
 
-    private func sendNudge(to id: String) {
-        guard id != youID, !nudgeBusy else { return }
+    private func reactionMenu(for id: String) -> some ViewModifier {
+        ReactionMenu(target: Binding(
+            get: { recipient?.id == id ? recipient : nil },
+            set: { if recipient?.id == id { recipient = $0 } }
+        ), reaction: availableReaction(id), sent: sentBadges(id), send: send)
+    }
+
+    private struct ReactionMenu: ViewModifier {
+        @Binding var target: Recipient?
+        let reaction: FriendReaction?
+        let sent: ReactionBadges
+        let send: (FriendReaction, Recipient) -> Void
+
+        func body(content: Content) -> some View {
+            content.confirmationDialog(
+                "Send to \(target?.name ?? "friend")",
+                isPresented: Binding(get: { target != nil }, set: { if !$0 { target = nil } }),
+                titleVisibility: .visible, presenting: target
+            ) { person in
+                if let reaction {
+                    let done = sent.includes(reaction)
+                    Button(done ? reaction.sentLabel : reaction.actionLabel) { send(reaction, person) }
+                        .disabled(done)
+                } else {
+                    Button("Waiting for today’s steps") {}.disabled(true)
+                }
+                Button("Cancel", role: .cancel) {}
+            }
+        }
+    }
+
+    private func chooseReaction(id: String, name: String) {
+        guard id != youID, !nudgeBusy, !choosingReaction else { return }
+        selectionDismiss?.cancel()
+        selectedPerson = id
+        reactionStatus = nil
+        recipient = Recipient(id: id, name: name)
+    }
+
+    private func send(_ reaction: FriendReaction, to target: Recipient) {
+        guard !nudgeBusy, target.id != youID else { return }
+        selectionDismiss?.cancel()
+        selectedPerson = target.id
         nudgeBusy = true
-        nudgeLabel = "Nudging"
+        reactionStatus = "Sending…"
         Task {
-            let ok = await onNudge(id)
-            guard selectedPerson == id else { return }
+            let ok = await onReaction(target.id, reaction)
             nudgeBusy = false
-            nudgeLabel = ok ? "Sent" : "Try again"
+            guard selectedPerson == target.id else { return }
+            reactionStatus = ok || sentBadges(target.id).includes(reaction) ? reaction.sentLabel : "Couldn’t send"
             scheduleSelectionDismiss()
         }
     }
@@ -638,7 +828,7 @@ struct ProgressChartView: View {
         return CGPoint(x: chart.minX + local.x, y: chart.minY + local.y)
     }
 
-    /// The 10k mark, and the resting spot halfway up to the vs-average line.
+    /// The 10k mark, and the resting spot halfway up to the chart header.
     private func bannerCenter(proxy: ChartProxy, geo: GeometryProxy) -> TenKBannerPlacement? {
         guard let local = tenKPlotPoint(proxy: proxy, geo: geo) else { return nil }
         let chart = geo.frame(in: .named("progressChart"))
@@ -647,22 +837,6 @@ struct ProgressChartView: View {
             sourceY: chart.minY + local.y,
             restY: chart.minY + local.y / 2
         )
-    }
-
-    private var goalMarks: [Int] {
-        let quarter = max(goal / 4, 1)
-        return [quarter, quarter * 2, quarter * 3, goal]
-    }
-
-    /// The top of the chart is the goal, unless someone has already walked past it.
-    private var goalCeiling: Double {
-        let mine = day.points.map(\.cumulativeSteps).filter(StepGoal.possible).max()
-            ?? (StepGoal.possible(day.stats.steps) ? day.stats.steps : 0)
-        let theirs = friends.flatMap(\.samples).map(\.steps).filter(StepGoal.possible).max() ?? 0
-        let typical = day.average.map(\.steps).filter(StepGoal.possible).max() ?? 0
-        let peak = max(goal, mine, theirs, typical)
-        if peak <= goal { return Double(goal) }
-        return Double(peak) * 1.08
     }
 
     @ViewBuilder
@@ -684,6 +858,52 @@ struct ProgressChartView: View {
         .background(Color.black.opacity(0.35), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 
+}
+
+/// Always keep the one-minute source intact. Coarser views take the final
+/// cumulative observation in each interval, including the unfinished live one.
+enum ChartInterval {
+    static let key = "steps.chart.intervalMinutes"
+    static let limits = 1...60
+
+    static func plot<T>(_ sorted: [T], start: Date, minutes: Int,
+                        date: (T) -> Date, steps: (T) -> Int) -> [T] {
+        let width = Double(min(limits.upperBound, max(limits.lowerBound, minutes)) * 60)
+        var result = [T]()
+        var bucket: Int?
+        for sample in sorted {
+            let index = Int(ceil(date(sample).timeIntervalSince(start) / width))
+            if index == bucket {
+                result[result.count - 1] = sample
+            } else {
+                result.append(sample)
+                bucket = index
+            }
+        }
+        // Omit interior points on flat runs only when drawing. Keep both ends
+        // so the line stays horizontal and the last portrait remains anchored.
+        return result.indices.compactMap { i in
+            if i > 0, i + 1 < result.count,
+               steps(result[i - 1]) == steps(result[i]), steps(result[i]) == steps(result[i + 1]) { return nil }
+            return result[i]
+        }
+    }
+}
+
+struct ChartIntervalControl: View {
+    @AppStorage(ChartInterval.key) private var minutes = 1
+
+    var body: some View {
+        AdjusterCapsule(
+            value: "\(minutes) min",
+            decreaseLabel: "Decrease chart interval",
+            increaseLabel: "Increase chart interval",
+            canDecrease: minutes > ChartInterval.limits.lowerBound,
+            canIncrease: minutes < ChartInterval.limits.upperBound,
+            decrease: { minutes = max(ChartInterval.limits.lowerBound, minutes - 1) },
+            increase: { minutes = min(ChartInterval.limits.upperBound, minutes + 1) }
+        )
+    }
 }
 
 struct PortraitSizeControl: View {
@@ -974,17 +1194,143 @@ private struct TenKMarker: View {
     }
 }
 
+private struct ReactionSenderList: View {
+    let type: FriendReaction
+    let senders: [ReactionSender]
+    let friends: [FriendCurve]
+    let portraits: [String: UIImage]
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            List(senders) { sender in
+                let friend = friends.first { $0.id == sender.code }
+                let name = friend?.name ?? sender.name
+                HStack(spacing: 12) {
+                    FaceAvatar(image: sender.code.flatMap { portraits[$0] }, name: name, size: 40)
+                        .accessibilityHidden(true)
+                    Text(name).font(.headline)
+                    Spacer()
+                    Text(sender.date, style: .time)
+                        .font(.subheadline).foregroundStyle(.secondary)
+                }
+                .accessibilityElement(children: .combine)
+            }
+            .listStyle(.plain)
+            .navigationTitle(type == .nudge ? "Who nudged you" : "Who sent Congrats")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { Button("Done") { dismiss() } }
+            .overlay { if senders.isEmpty { Text("No reactions today").foregroundStyle(.secondary) } }
+        }
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+        .preferredColorScheme(.dark)
+    }
+}
+
+private struct PlotReactions: View {
+    let badges: ReactionBadges
+    let showSenders: ((FriendReaction) -> Void)?
+
+    var body: some View {
+        GeometryReader { proxy in
+            let center = CGPoint(x: proxy.size.width / 2, y: proxy.size.height / 2)
+            let radius = center.y + 3
+            if badges.nudges > 0 {
+                arc(.nudge, count: badges.nudges, center: center, radius: radius)
+            }
+            if badges.hearts > 0 {
+                arc(.congrats, count: badges.hearts, center: center, radius: radius)
+            }
+        }
+    }
+
+    private func arc(_ type: FriendReaction, count: Int, center: CGPoint, radius: CGFloat) -> some View {
+        let top = type == .nudge
+        let gaps = Double(max(1, count - 1))
+        let ideal = min(top ? 18.0 : 16.0, max(top ? 14.0 : 10.0, Double(radius) * 0.66))
+        let size = min(ideal, Double(radius) * (top ? 2.05 : 2.36) / gaps)
+        let spacing = min(2.36 / gaps, size * (top ? 1.32 : 1) / Double(radius))
+        let extent = spacing * Double(count - 1) / 2
+        // Keep the tap areas away from the middle of the portrait.
+        let height = max(26, radius * (1 - CGFloat(cos(extent))) + 18)
+        let width = max(44, 2 * radius * CGFloat(sin(extent)) + 26)
+        let offset = max(height / 2 + 6, radius + 12 - height / 2)
+        return ZStack {
+            ForEach(0..<count, id: \.self) { i in
+                let angle = (Double(i) - Double(count - 1) / 2) * spacing
+                Group {
+                    if top {
+                        Text("👉").font(.system(size: size))
+                    } else {
+                        Image(systemName: "heart.fill")
+                            .font(.system(size: size * 0.88, weight: .bold))
+                            .foregroundStyle(.red)
+                            .background(Image(systemName: "heart.fill").font(.system(size: size, weight: .black)).foregroundStyle(.white))
+                    }
+                }
+                .fixedSize()
+                .shadow(color: .black.opacity(0.65), radius: 1.5, y: 1)
+                .offset(x: radius * CGFloat(sin(angle)),
+                        y: (top ? -1 : 1) * (radius * CGFloat(cos(angle)) - offset))
+            }
+        }
+        .frame(width: width, height: height)
+        .contentShape(Rectangle())
+        .onTapGesture { showSenders?(type) }
+        .allowsHitTesting(showSenders != nil)
+        .accessibilityHidden(true)
+        .position(x: center.x, y: center.y + (top ? -1 : 1) * offset)
+    }
+}
+
+private struct StepCallout: View {
+    let name: String
+    let steps: Int
+    let color: Color
+    let status: String?
+    let anchor: CGPoint
+    let canvasWidth: CGFloat
+    let radius: CGFloat
+    let badges: ReactionBadges
+
+    var body: some View {
+        let width = min(164, max(1, canvasWidth - 8))
+        let center = min(max(anchor.x, width / 2 + 4), canvasWidth - width / 2 - 4)
+        let above = radius + (badges.nudges > 0 ? 34 : 19)
+        let below = radius + (badges.hearts > 0 ? 34 : 19)
+        HStack(spacing: 5) {
+            if let status {
+                Text(status)
+            } else {
+                Text(name)
+                Text("\(Formatters.steps(steps)) steps")
+                    .monospacedDigit()
+                    .layoutPriority(1)
+            }
+        }
+        .font(.system(size: 12, weight: .bold, design: .rounded))
+        .lineLimit(1)
+        .foregroundStyle(.black)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(color, in: Capsule())
+        .shadow(color: .black.opacity(0.4), radius: 3, y: 1)
+        .frame(width: width)
+        .fixedSize()
+        .offset(x: center - anchor.x, y: anchor.y >= above + 14 ? -above : below)
+    }
+}
+
 private struct SelectablePlotMark<Mark: View>: View {
     var name: String
     var steps: Int
     var color: Color
     var selected: Bool
-    var nudgeTitle: String?
+    var badges: ReactionBadges
+    var showSenders: ((FriendReaction) -> Void)?
+    var canReact: Bool
     var nudgeDisabled: Bool
-    var accessoryOffset: CGFloat = 0
-    var stepsLift: CGFloat = 38
-    var nudgeDrop: CGFloat = 46
-    var scalesSelection: Bool = true
     var onAccount: (() -> Void)? = nil
     var onSelect: () -> Void
     var onHold: () -> Void
@@ -992,7 +1338,7 @@ private struct SelectablePlotMark<Mark: View>: View {
 
     var body: some View {
         mark()
-            .scaleEffect(selected && scalesSelection ? 1.5 : 1)
+            .scaleEffect(selected ? 1.5 : 1)
             .padding(6)
             .contentShape(Rectangle())
             .onTapGesture(perform: onSelect)
@@ -1001,28 +1347,25 @@ private struct SelectablePlotMark<Mark: View>: View {
                     onAccount()
                     return
                 }
-                guard nudgeTitle != nil, !nudgeDisabled else { return }
+                guard canReact, !nudgeDisabled else { return }
                 onHold()
             }
+            // Keep the badge taps separate from the portrait's selection and long press.
             .overlay {
-                if selected, let nudgeTitle {
-                    Text(nudgeTitle)
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(.black)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(color, in: Capsule())
-                        .fixedSize()
-                        .offset(x: accessoryOffset, y: nudgeDrop)
-                        .allowsHitTesting(false)
-                        .accessibilityHidden(true)
+                if badges != ReactionBadges() {
+                    PlotReactions(badges: badges, showSenders: showSenders)
+                        .scaleEffect(selected ? 1.5 : 1)
+                        .padding(6)
+                        .allowsHitTesting(showSenders != nil)
                 }
             }
             .accessibilityAddTraits(.isButton)
             .accessibilityLabel(selected ? "\(name), \(Formatters.steps(steps)) steps" : "Select \(name)")
-            .accessibilityHint(onAccount != nil ? "Press and hold to open your account" : (nudgeTitle == nil ? "" : "Push and hold to nudge"))
-            .modifier(NudgeAccess(enabled: nudgeTitle != nil && !nudgeDisabled, action: onHold))
+            .accessibilityValue([badges.nudges == 1 ? "1 nudge" : badges.nudges > 1 ? "\(badges.nudges) nudges" : "", badges.hearts == 1 ? "1 heart" : badges.hearts > 0 ? "\(badges.hearts) hearts" : ""].filter { !$0.isEmpty }.joined(separator: ", "))
+            .accessibilityHint(onAccount != nil ? "Press and hold to open your account" : (canReact ? "Tap for steps. Hold for friend options" : ""))
+            .modifier(NudgeAccess(enabled: canReact && !nudgeDisabled, action: onHold))
+            .modifier(NudgeAccess(enabled: showSenders != nil && badges.nudges > 0, name: "Who nudged you", action: { showSenders?(.nudge) }))
+            .modifier(NudgeAccess(enabled: showSenders != nil && badges.hearts > 0, name: "Who sent Congrats", action: { showSenders?(.congrats) }))
             .modifier(NudgeAccess(enabled: onAccount != nil, name: "Account", action: { onAccount?() }))
             .animation(.spring(response: 0.32, dampingFraction: 0.78), value: selected)
     }
@@ -1030,7 +1373,7 @@ private struct SelectablePlotMark<Mark: View>: View {
 
 private struct NudgeAccess: ViewModifier {
     var enabled: Bool
-    var name: String = "Nudge"
+    var name: String = "Friend options"
     var action: () -> Void
 
     func body(content: Content) -> some View {
@@ -1059,49 +1402,17 @@ private struct PlotPortrait: View {
     }
 }
 
-/// The photo's center is the last point on the line.
-private struct PlotPortraitRow: View {
-    var image: UIImage
-    var color: Color
-    var diameter: CGFloat
-    var borderWidth: CGFloat
-    var selected: Bool
+/// Keep the dash separate from the portrait's hit area and popover anchor.
+private struct PortraitPlacement {
+    static let dashWidth: CGFloat = 12
+    static let span = dashWidth + 4
+    let center: CGFloat
+    let dashOffset: CGFloat
 
-    var body: some View {
-        PlotPortrait(image: image, color: color, diameter: diameter, borderWidth: borderWidth)
-            .scaleEffect(selected ? 1.5 : 1)
-    }
-
-    /// Selected photos draw at 1.5×. The step count sits above the nudge, and the nudge sits between that count and the circle.
-    static func stepsLift(diameter: CGFloat) -> CGFloat {
-        let circleTop = diameter * 0.75
-        return circleTop + 6 + nudgeHeight + 6 + numberHeight / 2
-    }
-
-    static func nudgeDrop(diameter: CGFloat) -> CGFloat {
-        let circleTop = diameter * 0.75
-        return -(circleTop + 6 + nudgeHeight / 2)
-    }
-
-    private static let nudgeHeight: CGFloat = 24
-    private static let numberHeight: CGFloat = 16
-
-    /// The circle's center is the last point. A late point shifts left so the photo stays on the chart.
-    static func centerX(
-        pointX: CGFloat,
-        diameter: CGFloat,
-        dayEnd: CGFloat,
-        borderWidth: Double,
-        selected: Bool
-    ) -> CGFloat {
-        let scale: CGFloat = selected ? 1.5 : 1
-        let border = CGFloat(borderWidth)
-        var center = pointX
-        let visualRight = center + (diameter * scale) / 2 + (border * scale) / 2
-        if visualRight > dayEnd {
-            center -= visualRight - dayEnd
-        }
-        return center
+    init(point: CGFloat, diameter: CGFloat, border: CGFloat, selected: Bool) {
+        let radius = (diameter + border) * (selected ? 0.75 : 0.5)
+        center = point + Self.span + radius
+        dashOffset = -radius - Self.span + Self.dashWidth / 2
     }
 }
 
