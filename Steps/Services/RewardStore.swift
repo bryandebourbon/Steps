@@ -14,6 +14,11 @@ final class RewardStore {
     private(set) var cloudStatus = "Checking private iCloud…"
     private(set) var syncing = false
     private var ledger = WalkingLedger()
+
+    func recentRewards() -> [WalkingLedger.Progress] {
+        guard countingFrom != nil else { return [] }
+        return ledger.recentProgress(today: Date())
+    }
     private var owner = UserDefaults.standard.string(forKey: "rewards.owner") ?? ""
     private var pending = false
     private var revision = 0
@@ -162,8 +167,85 @@ final class RewardStore {
         }
         guard account == FriendStore.shared.code, earliest == countingFrom else { return }
         record(counts.map { DaySteps(date: $0.key, steps: $0.value) }, goal: goal)
+        await checkWalkingEvents(since: start)
+        guard account == activeCode, earliest == countingFrom else { return }
         lastImport = now
         healthStatus = "Apple Health history updated."
+    }
+
+    func checkWalkingEvents(since start: Date = Calendar.current.startOfDay(for: Date())) async {
+        guard let account = activeCode, let earliest = countingFrom, HealthKitService.isAvailable else { return }
+        let now = Date()
+        var rainyHours = Set<Date>()
+        for weather in StationHistory.shared.journal.values {
+            for window in weather.windows where window.kind == .rain {
+                var date = window.start
+                while date < min(now, window.end) {
+                    if date >= earliest, ledger.qualifies(on: WalkingLedger.index(date)) { rainyHours.insert(date) }
+                    date = date.addingTimeInterval(3600)
+                }
+            }
+        }
+        let firstRain = rainyHours.min().map { Calendar.current.startOfDay(for: $0) }
+        let from = min(firstRain ?? start, start)
+        let events = await HealthKitService.shared.walkingEvents(from: max(earliest, from), to: now, rainyHours: rainyHours)
+        guard activeCode == account, account == FriendStore.shared.code, earliest == countingFrom,
+              !events.earned.isEmpty else { return }
+        let previous = totals
+        ledger.recordTimedAwards(events, today: WalkingLedger.index(now))
+        totals = ledger.totals(today: lastDay)
+        if previous != totals { persistLedger() }
+    }
+
+    func recordCongrats(from account: String, sentAt date: Date) {
+        guard account == FriendStore.shared.code, prepareAccount(), activeCode == account else { return }
+        let day = WalkingLedger.index(date)
+        guard totals.badgeDays[.cheer]?.contains(day) != true else { return }
+        ledger.unlock(.cheer, day: day, today: WalkingLedger.index(Date()))
+        totals = ledger.totals(today: lastDay)
+        persistLedger()
+    }
+
+    struct SocialCheck: Equatable {
+        let account: String
+        let day: Int
+        let allFinished: Bool
+        let nudge: Date?
+    }
+
+    func socialCheck(for day: WalkDay, friends: FriendStore) -> SocialCheck? {
+        let now = Date()
+        guard day.source == .live, Calendar.current.isDate(day.date, inSameDayAs: now),
+              day.stats.steps >= 10_000, StepGoal.possible(day.stats.steps),
+              let account = activeCode, account == friends.code else { return nil }
+        let completed = Set(friends.friends.compactMap { friend -> String? in
+            guard let sample = friend.samples.last, Calendar.current.isDate(sample.date, inSameDayAs: now),
+                  sample.steps >= 10_000, StepGoal.possible(sample.steps) else { return nil }
+            return friend.id
+        })
+        let allFinished = friends.folders.contains {
+            WalkingLedger.groupFinished($0.codes.filter { $0 != account }, completed: completed)
+        }
+        return SocialCheck(account: account, day: WalkingLedger.index(now), allFinished: allFinished,
+                           nudge: friends.receivedToday.nudges.map(\.date).min())
+    }
+
+    func checkSocialAwards(_ check: SocialCheck) async {
+        guard check.account == activeCode, check.day == WalkingLedger.index(Date()) else { return }
+        if check.allFinished && totals.badgeDays[.together]?.contains(check.day) != true {
+            ledger.unlock(.together, day: check.day, today: check.day)
+            totals = ledger.totals(today: check.day)
+            persistLedger()
+        }
+        guard let nudge = check.nudge, totals.badgeDays[.response]?.contains(check.day) != true,
+              Calendar.current.isDateInToday(nudge), HealthKitService.isAvailable else { return }
+        let timeline = await HealthKitService.shared.todayStepTimeline()
+        guard check.account == activeCode, check.account == FriendStore.shared.code,
+              check.day == WalkingLedger.index(Date()), !Task.isCancelled,
+              WalkingLedger.responded(to: nudge, timeline: timeline) else { return }
+        ledger.unlock(.response, day: check.day, today: check.day)
+        totals = ledger.totals(today: check.day)
+        persistLedger()
     }
 
     func select(_ item: WalkStyle) {

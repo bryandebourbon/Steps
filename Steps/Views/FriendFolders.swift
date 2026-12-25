@@ -1,69 +1,94 @@
 import SwiftUI
 
-struct FriendFoldersRow: View {
+struct GroupSelector: View {
     @Environment(FriendStore.self) private var friends
-    var onEdit: () -> Void
-    var onAdd: () -> Void
-    @State private var lastTap: (id: String, time: Date)?
+    let onEdit: (String) -> Void
 
     var body: some View {
-        HStack(spacing: 8.4) {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8.4) {
-                    ForEach(friends.folders) { folder in
-                        let selected = friends.selectedFolderID == folder.id
-                        Button {
-                            open(folder)
-                        } label: {
-                            pill(folder.name, selected: selected)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(folder.name)
-                        .accessibilityHint(selected ? "Edits this group" : "Shows this group. Tap again to edit.")
-                        .accessibilityAddTraits(selected ? .isSelected : [])
-                    }
+        let current = friends.folders.first { $0.id == friends.selectedFolderID }
+        SelectorPill(title: current?.name ?? "Groups") {
+            Picker("Group", selection: Binding(
+                get: { friends.selectedFolderID },
+                set: { friends.selectedFolderID = $0 }
+            )) {
+                ForEach(friends.folders) { folder in
+                    Text(folder.name).tag(Optional(folder.id))
                 }
-                .padding(.leading, 16)
-                .padding(.trailing, 4)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            textButton("Add group", action: onAdd)
-                .fixedSize()
-                .padding(.trailing, 16)
+            .pickerStyle(.inline)
+            Divider()
+            if let current {
+                Button("Edit group", systemImage: "pencil") { onEdit(current.id) }
+            }
+            Button("Add group", systemImage: "plus") {
+                onEdit(friends.addFolder().id)
+            }
         }
-        .frame(height: 36.4)
+        .accessibilityLabel("Group, " + (current?.name ?? "Select group"))
+        .accessibilityHint("Choose, edit or add a group")
     }
+}
 
-    private func open(_ folder: FriendFolder) {
-        let now = Date()
-        let alreadySelected = friends.selectedFolderID == folder.id
-        let doubleTap = lastTap?.id == folder.id && now.timeIntervalSince(lastTap?.time ?? .distantPast) < 0.4
-        lastTap = (folder.id, now)
-        friends.selectedFolderID = folder.id
-        if alreadySelected || doubleTap {
-            onEdit()
-        }
-    }
+struct AddGroupOrFriendMenu: View {
+    @Environment(FriendStore.self) private var friends
+    let onEditGroup: (String) -> Void
+    let onAddFriend: () -> Void
 
-    private func textButton(_ title: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            pill(title, selected: false)
+    var body: some View {
+        Menu {
+            Button("Add group", systemImage: "person.2.badge.plus") {
+                onEditGroup(friends.addFolder().id)
+            }
+            Button("Add friend", systemImage: "person.badge.plus", action: onAddFriend)
+        } label: {
+            Image(systemName: "plus")
+                .font(.system(size: 18, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(width: 44, height: 44)
+                .contentShape(Circle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(title)
+        .selectorGlass()
+        .accessibilityLabel("Add group or friend")
     }
+}
 
-    private func pill(_ text: String, selected: Bool) -> some View {
-        Text(text)
-            .font(.system(size: 16.8, weight: selected ? .semibold : .medium))
-            .foregroundStyle(selected ? Color.black : Color.white.opacity(0.82))
-            .lineLimit(1)
-            .padding(.horizontal, 12.6)
-            .padding(.vertical, 5.6)
-            .background(selected ? Color.white : Color.clear, in: Capsule())
-            .overlay {
-                Capsule().stroke(Color.white.opacity(selected ? 0 : 0.28), lineWidth: 1.4)
+struct SelectorPill<Content: View>: View {
+    let title: String
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        Menu {
+            content()
+        } label: {
+            HStack(spacing: 6) {
+                Text(title)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundStyle(.secondary)
             }
+            .font(.system(size: 15, weight: .semibold))
+            .foregroundStyle(.white)
+            .padding(.horizontal, 14)
+            .frame(height: 44)
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .selectorGlass()
+    }
+}
+
+private extension View {
+    @ViewBuilder
+    func selectorGlass() -> some View {
+        if #available(iOS 26.0, *) {
+            glassEffect(.regular.interactive(), in: Capsule())
+        } else {
+            background(.ultraThinMaterial, in: Capsule())
+                .overlay(Capsule().strokeBorder(.white.opacity(0.18), lineWidth: 1))
+        }
     }
 }
 

@@ -12,34 +12,62 @@ struct WeekBarChart: View {
     var chartHeight: CGFloat = 180
     var selected: Date
     var friends: [FriendWeekMark] = []
+    var rewards: Binding<RewardSelection?>?
+    @AppStorage("steps.week.showGraph") private var showGraph = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    var onEditGroup: (String) -> Void
+    var onAddFriend: () -> Void
     var onSelect: (Date) -> Void
 
     /// Nil stays on the latest week. Older weeks sit to its left.
     @State private var page: Int?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            weekTitles
-            weekPages
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                GroupSelector(onEdit: onEditGroup)
+                if rewards != nil {
+                    SelectorPill(title: showGraph ? title : "Your stats") {
+                        Picker("View", selection: $showGraph) {
+                            Text("Your stats").tag(false)
+                            Text(title).tag(true)
+                        }
+                        .pickerStyle(.inline)
+                    }
+                    .accessibilityHint("Choose your stats or the weekly chart")
+                    .layoutPriority(1)
+                } else {
+                    titleText.lineLimit(1).minimumScaleFactor(0.7)
+                        .font(.headline)
+                }
+                Spacer(minLength: 0)
+                AddGroupOrFriendMenu(onEditGroup: onEditGroup, onAddFriend: onAddFriend)
+                    .fixedSize()
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            if let rewards, !showGraph {
+                RewardCards(selection: rewards)
+                    .frame(height: chartHeight)
+            } else {
+                accessibleWeek
+            }
         }
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: showGraph)
         .onChange(of: weeks.count) { _, count in
             if let page, page >= count { self.page = max(count - 1, 0) }
         }
         .onChange(of: selected) { _, date in
             reveal(date)
         }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(accessibilityText)
-        .accessibilityAction(named: "Previous week") { shift(-1) }
-        .accessibilityAction(named: "Next week") { shift(1) }
+        .onAppear { reveal(selected) }
     }
 
-    private var weekTitles: some View {
-        titleText
-            .font(.system(size: 18, weight: .bold))
-            .lineLimit(1)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .frame(height: 26)
+    private var accessibleWeek: some View {
+        weekPages
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(accessibilityText)
+            .accessibilityAction(named: "Previous week") { shift(-1) }
+            .accessibilityAction(named: "Next week") { shift(1) }
     }
 
     /// “This week” plus the selected weekday in the same blue as the bar border.

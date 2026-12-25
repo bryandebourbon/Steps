@@ -115,6 +115,35 @@ final class HealthKitService {
         return await stepTimeline(from: start, to: Date())
     }
 
+    /// Keep only badge dates. Quarter-hour samples never leave this query.
+    func walkingEvents(from start: Date, to end: Date, rainyHours: Set<Date>) async -> WalkingLedger.TimedAwards {
+        guard start < end, let type = HKQuantityType.quantityType(forIdentifier: .stepCount) else { return .init() }
+        let calendar = Calendar.current
+        let predicate = HKQuery.predicateForSamples(withStart: start, end: end, options: .strictStartDate)
+        return await withCheckedContinuation { continuation in
+            let query = HKStatisticsCollectionQuery(
+                quantityType: type, quantitySamplePredicate: predicate, options: .cumulativeSum,
+                anchorDate: calendar.startOfDay(for: end), intervalComponents: DateComponents(minute: 15)
+            )
+            query.initialResultsHandler = { _, collection, _ in
+                var events = WalkingLedger.TimedAwards()
+                collection?.enumerateStatistics(from: start, to: end) { stat, _ in
+                    let date = stat.startDate
+                    guard date < end else { return }
+                    let parts = calendar.dateComponents([.hour, .minute], from: date)
+                    guard let hour = parts.hour, let minute = parts.minute else { return }
+                    let hourStart = date.addingTimeInterval(-Double(minute * 60))
+                    events.add(day: WalkingLedger.index(date, zone: calendar.timeZone),
+                               hour: hour, minute: minute,
+                               steps: stat.sumQuantity()?.doubleValue(for: .count()) ?? 0,
+                               rainy: rainyHours.contains(hourStart))
+                }
+                continuation.resume(returning: events)
+            }
+            store.execute(query)
+        }
+    }
+
     func stepTimeline(from start: Date, to end: Date) async -> [(date: Date, steps: Double)] {
         guard let type = HKQuantityType.quantityType(forIdentifier: .stepCount) else { return [] }
         let interval = DateComponents(minute: 1)

@@ -128,6 +128,7 @@ final class FriendStore {
     private var reactionDays: [String: ReactionDay] = [:]
 
     private var sentReactions = Set<String>()
+    @ObservationIgnored private var checkedCongratsDates = Set<String>()
     @ObservationIgnored private var sendingReactions = Set<String>()
     private var inboxOwner = ""
     private var inboxDay = ""
@@ -139,6 +140,13 @@ final class FriendStore {
 
     private func lastReactionKey(_ type: FriendReaction, from sender: String, to recipient: String) -> String {
         "steps.lastReaction.\(sender).\(recipient).\(type.rawValue)"
+    }
+
+    var hasSentCongrats: Bool {
+        guard let mine = FriendCode.normalize(code) else { return false }
+        return sentReactions.contains { $0.hasPrefix("congrats#") && $0.hasSuffix("#\(mine)") }
+            || defaults.bool(forKey: "steps.cheered.\(mine)")
+            || saved.contains { defaults.string(forKey: lastReactionKey(.congrats, from: mine, to: $0.code)) != nil }
     }
 
     func sentBadges(to recipient: String) -> ReactionBadges {
@@ -689,7 +697,7 @@ final class FriendStore {
         var anyBad = false
         for friend in saved {
             let visible = friends.first { $0.id == friend.code }?.samples ?? []
-            let previous = visible.isEmpty
+            let previous = (visible.first?.date ?? .distantPast) < dayStart
                 ? rememberedSamples(for: friend.code, day: today, start: dayStart)
                 : visible
             let samples: [FriendSample]
@@ -734,7 +742,7 @@ final class FriendStore {
                     if let meta = WeekSteps.AccountBlob.payload(from: encoded),
                        let historyText = meta.history,
                        let saved = ChartHistory.decode(historyText)[today] {
-                        let historic = Self.believable(DayCharts.samples(encoded: saved, day: today, zone: zone))
+                        let historic = Self.believable(Self.decode(saved, friendDay: today, zone: zone, viewerStart: dayStart))
                         chosen = Self.chooseCurve(chosen, over: historic)
                     }
                     samples = chosen
@@ -992,6 +1000,9 @@ final class FriendStore {
               cache.day == day,
               let curve = cache.curves.first(where: { $0.code == code }),
               curve.offsets.count == curve.steps.count else { return [] }
+        // Discard old synthetic midnight-to-now carry lines on upgrade.
+        if curve.steps.count == 2, curve.offsets.first == 0, curve.steps.first == curve.steps.last,
+           (curve.steps.first ?? 0) > 0 { return [] }
         return Self.believable(zip(curve.offsets, curve.steps).enumerated().map { index, pair in
             FriendSample(id: index, date: start.addingTimeInterval(pair.0), steps: pair.1)
         })
@@ -1518,13 +1529,40 @@ final class FriendStore {
                 }
             }
         }
-        guard !lookups.isEmpty, let rows = try? await container.publicCloudDatabase.records(
-            for: Array(lookups.keys), desiredKeys: []
+        // Older versions saved only the last send per friend. Recover the actual
+        // creation time rather than interpreting the recipient's day as ours.
+        var priorSends = Set<CKRecord.ID>()
+        if accountCreated != nil {
+            for friend in saved {
+                let key = lastReactionKey(.congrats, from: mine, to: friend.code)
+                guard let name = defaults.string(forKey: key),
+                      name.hasPrefix("congrats#\(friend.code)#"),
+                      !checkedCongratsDates.contains(name) else { continue }
+                priorSends.insert(CKRecord.ID(recordName: name))
+            }
+        }
+        let ids = priorSends.union(lookups.keys)
+        guard !ids.isEmpty, let rows = try? await container.publicCloudDatabase.records(
+            for: Array(ids), desiredKeys: []
         ), mine == code else { return }
         for (id, result) in rows {
+            if priorSends.contains(id) {
+                switch result {
+                case .success(let record):
+                    if let date = record.creationDate {
+                        RewardStore.shared.recordCongrats(from: mine, sentAt: date)
+                        checkedCongratsDates.insert(id.recordName)
+                    }
+                case .failure(let error):
+                    if (error as? CKError)?.code == .unknownItem { checkedCongratsDates.insert(id.recordName) }
+                }
+            }
             guard case .success(let row) = result, let (name, interval) = lookups[id],
                   id.recordName == name || row.creationDate.map(interval.contains) == true else { continue }
             sentReactions.insert(name)
+            if name.hasPrefix("congrats#"), let created = row.creationDate {
+                RewardStore.shared.recordCongrats(from: mine, sentAt: created)
+            }
         }
     }
 
@@ -1675,13 +1713,17 @@ final class FriendStore {
                 saving: [record], deleting: [], savePolicy: .ifServerRecordUnchanged, atomically: false
             )
             guard let saved = result.saveResults[record.recordID] else { return false }
-            _ = try saved.get()
+            let confirmed = try saved.get()
+            if reaction == .congrats {
+                RewardStore.shared.recordCongrats(from: mine, sentAt: confirmed.creationDate ?? Date())
+            }
         } catch let error as CKError where error.code == .serverRecordChanged {
             sentReactions.insert(name)
             return false
         } catch { return false }
         sentReactions.insert(name)
         defaults.set(name, forKey: key)
+        if reaction == .congrats { defaults.set(true, forKey: "steps.cheered.\(mine)") }
         if let previous, previous != name, previous.hasPrefix(prefix) {
             Task { _ = try? await database.deleteRecord(withID: CKRecord.ID(recordName: previous)) }
         }
@@ -2224,8 +2266,13 @@ final class FriendStore {
     ) -> [FriendSample] {
         let friendZone = zone ?? TimeZone.current
         guard let origin = startOfDay(friendDay, zone: friendZone) else { return [] }
-        let viewerEnd = viewerStart.addingTimeInterval(24 * 60 * 60)
-        let friendEnd = origin.addingTimeInterval(24 * 60 * 60)
+        // A previous date in a western time zone can overlap our morning.
+        // Never use its closing total as the starting value for today's chart.
+        var local = Calendar.current
+        local.timeZone = friendZone
+        guard friendDay == dayKey(viewerStart),
+              let viewerEnd = Calendar.current.date(byAdding: .day, value: 1, to: viewerStart),
+              let friendEnd = local.date(byAdding: .day, value: 1, to: origin) else { return [] }
         guard origin < viewerEnd, friendEnd > viewerStart else { return [] }
 
         var points: [(date: Date, steps: Int)] = [(origin, 0)]

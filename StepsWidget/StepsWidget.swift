@@ -1493,7 +1493,9 @@ private enum WidgetFriends {
         }
         let todayKey = dayKey(today)
         return read().enumerated().map { offset, friend in
-            let fresh = friend.savedDay == nil || friend.savedDay == todayKey
+            let carried = friend.steps.count == 2 && friend.offsets.first == 0 &&
+                friend.steps.first == friend.steps.last && (friend.steps.first ?? 0) > 0
+            let fresh = friend.savedDay == todayKey && !carried
             let points = fresh
                 ? zip(friend.offsets, friend.steps).enumerated().map { index, pair in
                     StepSample(id: index, date: today.addingTimeInterval(pair.0), steps: pair.1)
@@ -1601,8 +1603,13 @@ private enum WidgetFriends {
     ) -> [(date: Date, steps: Int)] {
         let friendZone = zone ?? TimeZone.current
         guard let origin = startOfDay(friendDay, zone: friendZone) else { return [] }
-        let viewerEnd = viewerStart.addingTimeInterval(24 * 60 * 60)
-        let friendEnd = origin.addingTimeInterval(24 * 60 * 60)
+        // A previous date in a western time zone can overlap our morning.
+        // Never use its closing total as the starting value for today's chart.
+        var local = Calendar.current
+        local.timeZone = friendZone
+        guard friendDay == dayKey(viewerStart),
+              let viewerEnd = Calendar.current.date(byAdding: .day, value: 1, to: viewerStart),
+              let friendEnd = local.date(byAdding: .day, value: 1, to: origin) else { return [] }
         guard origin < viewerEnd, friendEnd > viewerStart else { return [] }
 
         var points: [(date: Date, steps: Int)] = [(origin, 0)]

@@ -21,51 +21,500 @@ enum TodaySummaryRow {
     }
 }
 
-struct RewardsRow: View {
-    let friends: FriendStore
-    private let rewards = RewardStore.shared
-    @State private var open = false
+enum RewardMetric: String, CaseIterable {
+    case streak = "Streak", days = "Days >10K", coins = "Coins", awards = "Awards"
+
+    var icon: String {
+        switch self {
+        case .streak: "flame.fill"
+        case .days: "figure.walk"
+        case .coins: "centsign.circle.fill"
+        case .awards: "trophy.fill"
+        }
+    }
+
+    var tint: Color {
+        switch self {
+        case .streak: .orange
+        case .days: .mint
+        case .coins: .yellow
+        case .awards: .purple
+        }
+    }
+
+    @MainActor var value: Int {
+        let rewards = RewardStore.shared
+        switch self {
+        case .streak: return rewards.totals.streak
+        case .days: return rewards.totals.days
+        case .coins: return rewards.wallet.balance
+        case .awards: return WalkingBadge.allCases.filter { $0.earned }.count
+        }
+    }
+
+    var caption: String {
+        switch self {
+        case .streak: "Consecutive days over 10,000 steps"
+        case .days: "Total qualifying days by date"
+        case .coins: "Coins earned by source"
+        case .awards: "Badges earned"
+        }
+    }
+
+    @MainActor var bars: [RewardBar] {
+        let rewards = RewardStore.shared
+        let totals = rewards.totals
+        switch self {
+        case .streak, .days:
+            return rewards.recentRewards().map {
+                RewardBar($0.date.formatted(.dateTime.weekday(.abbreviated)),
+                          self == .streak ? $0.streak : $0.days)
+            }
+        case .coins:
+            let prior = totals.priorCoins + max(0, rewards.wallet.earned - totals.earned)
+            var bars = [RewardBar("Steps", totals.base), RewardBar("Goals", totals.goals * 5),
+                        RewardBar("Streaks", totals.bonus)]
+            if prior > 0 { bars.append(RewardBar("Prior", prior)) }
+            return bars
+        case .awards: return []
+        }
+    }
+}
+
+struct RewardBar {
+    let label: String
+    let value: Int
+    init(_ label: String, _ value: Int) {
+        self.label = label
+        self.value = value
+    }
+}
+
+struct RewardSelection {
+    let metric: RewardMetric
+    let frame: CGRect
+}
+
+private struct RewardSurface: View {
+    let tint: Color
+    let radius: CGFloat
 
     var body: some View {
-        let totals = rewards.totals
-        Button { open = true } label: {
-            ViewThatFits(in: .horizontal) {
-                stats(compact: false)
-                stats(compact: true)
+        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+        shape.fill(.black)
+            .overlay(shape.fill(LinearGradient(colors: [tint.opacity(0.15), .white.opacity(0.055)],
+                                               startPoint: .top, endPoint: .bottom)))
+            .overlay(shape.strokeBorder(tint.opacity(0.23), lineWidth: 1))
+    }
+}
+
+struct RewardCards: View {
+    @Binding var selection: RewardSelection?
+
+    var body: some View {
+        HStack(spacing: 7) {
+            ForEach(RewardMetric.allCases, id: \.self) { metric in
+                GeometryReader { proxy in
+                    Button {
+                        selection = RewardSelection(metric: metric, frame: proxy.frame(in: .named("stepsScreen")))
+                    } label: {
+                        Self.face(metric)
+                            .background(RewardSurface(tint: metric.tint, radius: 18))
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("\(metric.rawValue), \(metric.value.formatted())")
+                    .accessibilityHint(metric == .awards ? "Show badge collection" : "Show chart")
+                    .opacity(selection?.metric == metric ? 0 : 1)
+                }
             }
-            .font(TodaySummaryRow.font)
-            .lineLimit(1)
-            .minimumScaleFactor(0.7)
-            .frame(minHeight: TodaySummaryRow.height)
-            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .padding(.vertical, 4)
+    }
+
+    static func coinLabel(_ balance: Int) -> String {
+        guard balance >= 1_000 else { return balance.formatted() }
+        guard balance >= 1_000_000 else { return "\(balance / 1_000)k" }
+        let tenths = balance / 100_000
+        let amount = (Double(tenths) / 10).formatted(.number.precision(.fractionLength(0...1)))
+        return amount + "M"
+    }
+
+    static func face(_ metric: RewardMetric) -> some View {
+        let value = metric.value
+        return VStack(spacing: 3) {
+            Image(systemName: metric.icon)
+                .font(.system(size: 21, weight: .semibold))
+                .frame(height: 25)
+                .foregroundStyle(metric.tint)
+            Text(metric == .coins ? coinLabel(value) : value.formatted())
+                .font(.system(size: 27, weight: .bold, design: .rounded))
+                .monospacedDigit()
+                .foregroundStyle(.white)
+                .minimumScaleFactor(0.38)
+                .frame(height: 35)
+                .contentTransition(.numericText())
+            Text(metric.rawValue)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.white.opacity(0.76))
+        }
+        .lineLimit(1)
+        .minimumScaleFactor(0.55)
+        .padding(.horizontal, 4)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+struct RewardOverlay: View {
+    let selection: RewardSelection
+    let friends: FriendStore
+    let dismiss: () -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var expanded = false
+    @State private var showRewards = false
+    @State private var badge: WalkingBadge?
+
+    private var metric: RewardMetric { selection.metric }
+    private var motion: Animation {
+        reduceMotion ? .easeInOut(duration: 0.16) : .spring(duration: 0.42, bounce: 0.1)
+    }
+
+    var body: some View {
+        GeometryReader { geo in
+            let source = selection.frame
+            let size = CGSize(width: min(geo.size.width - 32, 460), height: min(geo.size.height - 24, metric == .awards ? 650 : 380))
+            let large = expanded || reduceMotion
+            Color.black.opacity(expanded ? 0.72 : 0)
+                .ignoresSafeArea()
+                .contentShape(Rectangle())
+                .onTapGesture { close() }
+                .accessibilityHidden(true)
+            RewardSurface(tint: metric.tint, radius: large ? 30 : 18)
+                .overlay {
+                    RewardCards.face(metric)
+                        .frame(width: source.width, height: source.height)
+                        .opacity(expanded ? 0 : 1)
+                        .accessibilityHidden(true)
+                }
+                .overlay {
+                    detail
+                        .frame(width: size.width, height: size.height)
+                        .opacity(expanded ? 1 : 0)
+                }
+                .clipShape(RoundedRectangle(cornerRadius: large ? 30 : 18, style: .continuous))
+                .frame(width: large ? size.width : source.width, height: large ? size.height : source.height)
+                .position(x: large ? geo.size.width / 2 : source.midX,
+                          y: large ? geo.size.height / 2 : source.midY)
+                .opacity(reduceMotion && !expanded ? 0 : 1)
+                .simultaneousGesture(DragGesture(minimumDistance: 16).onEnded {
+                    // Leave vertical drags inside the badge grid for scrolling.
+                    if badge == nil && $0.translation.height > 55 && (metric != .awards || $0.startLocation.y < 104) { close() }
+                })
+        }
+        .onAppear { withAnimation(motion) { expanded = true } }
+        .accessibilityAction(.escape) {
+            if badge == nil { close() } else { selectBadge(nil) }
+        }
+        .sheet(isPresented: $showRewards) { RewardsView(friends: friends) }
+    }
+
+    private func selectBadge(_ value: WalkingBadge?) {
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.24)) { badge = value }
+    }
+
+    private func close() {
+        guard expanded else { return }
+        withAnimation(motion, completionCriteria: .removed) {
+            expanded = false
+        } completion: {
+            dismiss()
+        }
+    }
+
+    private var detail: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                if badge != nil {
+                    Button { selectBadge(nil) } label: {
+                        Label("Awards", systemImage: "chevron.left")
+                            .font(.headline)
+                            .frame(minHeight: 44)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Back to awards")
+                } else {
+                    Label(metric.rawValue, systemImage: metric.icon)
+                        .font(.title3.bold())
+                        .foregroundStyle(metric.tint)
+                }
+                Spacer()
+                Button(action: close) {
+                    Image(systemName: "xmark.circle.fill").font(.title2)
+                        .foregroundStyle(.white, .white.opacity(0.15))
+                        .frame(width: 44, height: 44)
+                }
+                .accessibilityLabel("Close")
+            }
+            if metric == .awards {
+                ZStack {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("\(metric.value) of \(WalkingBadge.allCases.count) badges earned")
+                            .font(.headline)
+                        BadgeCollection(onSelect: selectBadge)
+                    }
+                    .opacity(badge == nil ? 1 : 0)
+                    .accessibilityHidden(badge != nil)
+                    .allowsHitTesting(badge == nil)
+                    if let badge {
+                        AwardViewer(badge: badge)
+                            .transition(reduceMotion ? .opacity : .scale(scale: 0.84).combined(with: .opacity))
+                    }
+                }
+            } else {
+                Text(metric.value.formatted())
+                    .font(.system(size: 48, weight: .bold, design: .rounded))
+                    .monospacedDigit()
+                Text(metric.caption)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.secondary)
+                chart
+            }
+            if metric == .coins {
+                Button { showRewards = true } label: {
+                    Label("Walking rewards", systemImage: "chevron.right.circle")
+                        .font(.subheadline.bold())
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                }
+                .tint(metric.tint)
+            }
+        }
+        .padding(20)
         .foregroundStyle(.white)
-        .padding(.horizontal, 16)
-        .accessibilityLabel("\(totals.streak) day streak, \(totals.days) days over 10,000 steps, \(rewards.wallet.balance) coins")
-        .accessibilityHint("Open milestones and rewards")
-        .sheet(isPresented: $open) { RewardsView(friends: friends) }
     }
 
-    private func stats(compact: Bool) -> some View {
-        let totals = rewards.totals
-        let days = totals.days == 1 ? "day" : "days"
-        return HStack(spacing: compact ? 2 : 8) {
-            stat("flame.fill", .orange, totals.streak, "streak")
-            Spacer(minLength: 0)
-            stat("figure.walk", .mint, totals.days, compact ? days : days + " >10K")
-            Spacer(minLength: 0)
-            stat("centsign.circle.fill", .yellow, rewards.wallet.balance, "coins")
-            TodaySummaryRow.chevron
+    private var chart: some View {
+        let bars = metric.bars
+        let peak = max(1, bars.map(\.value).max() ?? 0)
+        return GeometryReader { geo in
+            if bars.isEmpty {
+                Text(RewardStore.shared.healthStatus)
+                    .font(.footnote)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                HStack(alignment: .bottom, spacing: 4) {
+                    ForEach(bars, id: \.label) { bar in
+                        VStack(spacing: 6) {
+                            Text(bar.value.formatted()).font(.caption.bold()).monospacedDigit()
+                            RoundedRectangle(cornerRadius: 5)
+                                .fill(metric.tint.gradient)
+                                .frame(maxWidth: 46)
+                                .frame(height: max(2, (geo.size.height - 54) * CGFloat(bar.value) / CGFloat(peak)))
+                                .opacity(bar.value == 0 ? 0.25 : 1)
+                            Text(bar.label).font(.caption).foregroundStyle(.secondary)
+                        }
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.5)
+                        .frame(maxWidth: .infinity)
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel("\(bar.label), \(bar.value.formatted())")
+                    }
+                }
+                .frame(maxHeight: .infinity, alignment: .bottom)
+            }
+        }
+    }
+}
+
+typealias WalkingBadge = WalkingLedger.Event
+
+struct BadgeHistory: Hashable {
+    let count: Int
+    let firstDay: Int?
+    let limited: Bool
+
+    var dateLabel: String { limited ? "First recorded" : "First earned" }
+    var dateText: String {
+        guard let firstDay else { return "Date unavailable" }
+        // Day keys are calendar ordinals, not instants. Format in UTC to avoid
+        // shifting an award to yesterday when the device changes time zone.
+        let utc = TimeZone(secondsFromGMT: 0)!
+        let reference = Date(timeIntervalSinceReferenceDate: 0)
+        let offset = firstDay - WalkingLedger.index(reference, zone: utc)
+        let date = reference.addingTimeInterval(Double(offset) * 86_400)
+        var format = Date.FormatStyle.dateTime.month(.abbreviated).day().year()
+        format.timeZone = utc
+        return date.formatted(format)
+    }
+
+    var description: String {
+        guard count > 0 else { return "Locked" }
+        let times = count == 1 ? "once" : "\(count.formatted()) times"
+        return "Earned \(times). " + (firstDay == nil ? dateText : "\(dateLabel) \(dateText)")
+    }
+}
+
+extension WalkingBadge {
+    var title: String {
+        switch self {
+        case .early: "Early Riser"
+        case .weekend: "Weekend Warrior"
+        case .storm: "Storm Walker"
+        case .cheer: "Cheerleader"
+        case .back: "Back in Stride"
+        case .double: "Double Duty"
+        case .lunch: "Lunch Break"
+        case .night: "Night Owl"
+        case .photoFinish: "Photo Finish"
+        case .together: "Better Together"
+        case .response: "Perfect Response"
+        case .personalBest: "Personal Best"
+        case .comebackKid: "The Comeback Kid"
+        case .week: "On Fire"
+        case .month: "Trailblazer"
+        case .century: "Centurion"
         }
     }
 
-    private func stat(_ icon: String, _ color: Color, _ value: Int, _ label: String) -> some View {
-        HStack(spacing: 4) {
-            Image(systemName: icon).foregroundStyle(color).frame(width: TodaySummaryRow.iconWidth)
-            Text(value.formatted()).monospacedDigit()
-            Text(label).foregroundStyle(.secondary)
+    var artwork: (symbol: String, top: Color, bottom: Color, ink: Color, sides: Int) {
+        switch self {
+        case .early: ("sunrise.fill", .yellow, .pink, .white, 16)
+        case .weekend: ("figure.hiking", .mint, .teal, .indigo, 6)
+        case .storm: ("cloud.rain.fill", .cyan, .indigo, .white, 8)
+        case .cheer: ("heart.fill", .pink, .purple, .white, 12)
+        case .back: ("arrow.uturn.up.circle.fill", .green, .teal, .white, 10)
+        case .double: ("shoe.2.fill", .yellow, .orange, .brown, 7)
+        case .lunch: ("fork.knife", .yellow, .green, .black, 8)
+        case .night: ("moon.stars.fill", .indigo, .purple, .yellow, 12)
+        case .photoFinish: ("flag.checkered", .orange, .pink, .white, 6)
+        case .together: ("person.3.fill", .teal, .blue, .white, 10)
+        case .response: ("bolt.fill", .purple, .pink, .yellow, 14)
+        case .personalBest: ("medal.fill", .yellow, .orange, .indigo, 16)
+        case .comebackKid: ("arrow.up.forward", .cyan, .green, .indigo, 7)
+        case .week: ("flame.fill", .orange, .red, .yellow, 14)
+        case .month: ("mountain.2.fill", .blue, .purple, .white, 6)
+        case .century: ("crown.fill", .purple, .indigo, .yellow, 10)
         }
+    }
+
+    var rule: String {
+        switch self {
+        case .early: "Walk 2,000 steps between 5 and 8 AM in one day."
+        case .weekend: "Go over 10,000 steps on both Saturday and Sunday of the same weekend."
+        case .storm: "Go over 10,000 steps on a day with 6 rainy hours, including 2,000 steps during rain. Indoor steps count."
+        case .cheer: "Send a friend congratulations for reaching 10,000 steps."
+        case .back: "Go over 10,000 steps again after a break of at least one day."
+        case .double: "Walk at least 20,000 steps in a single day."
+        case .lunch: "Walk 3,000 steps between noon and 2 PM in one day."
+        case .night: "Walk 2,000 steps between 9 PM and midnight."
+        case .photoFinish: "Reach 10,000 steps in the last 15 minutes of the day."
+        case .together: "Reach 10,000 steps on the same day as every friend in one of your groups."
+        case .response: "Receive a nudge, then reach 10,000 steps later that day."
+        case .personalBest: "Beat your highest daily step count since joining Steps."
+        case .comebackKid: "Have fewer than 2,000 steps at 5 PM and finish the day above 10,000."
+        case .week: "Go over 10,000 steps for 7 days in a row."
+        case .month: "Go over 10,000 steps for 30 days in a row."
+        case .century: "Go over 10,000 steps for 100 days in a row."
+        }
+    }
+
+    @MainActor var history: BadgeHistory {
+        let days = RewardStore.shared.totals.badgeDays[self] ?? []
+        let legacy = self == .cheer && days.isEmpty && FriendStore.shared.hasSentCongrats
+        return BadgeHistory(count: legacy ? 1 : days.count, firstDay: days.min(),
+                            limited: [.cheer, .response, .together, .storm].contains(self))
+    }
+
+    @MainActor var earned: Bool { history.count > 0 }
+}
+
+struct BadgeSeal: Shape {
+    let sides: Int
+
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        let radius = min(rect.width, rect.height) / 2
+        for i in 0..<(2 * sides) {
+            let angle = CGFloat(i) * .pi / CGFloat(sides) - .pi / 2
+            let r = radius * (i.isMultiple(of: 2) ? 1 : 0.88)
+            let point = CGPoint(x: rect.midX + r * cos(angle), y: rect.midY + r * sin(angle))
+            if i == 0 { path.move(to: point) } else { path.addLine(to: point) }
+        }
+        path.closeSubpath()
+        return path
+    }
+}
+
+private struct BadgeCollection: View {
+    let onSelect: (WalkingBadge) -> Void
+    private let columns = [GridItem(.adaptive(minimum: 78), spacing: 6)]
+
+    var body: some View {
+        VStack(spacing: 10) {
+            ScrollView {
+                LazyVGrid(columns: columns, spacing: 10) {
+                    ForEach(WalkingBadge.allCases, id: \.self) { badge in
+                        let history = badge.history
+                        Button { onSelect(badge) } label: {
+                            VStack(spacing: 5) {
+                                sticker(badge)
+                                    .saturation(badge.earned ? 1 : 0.1)
+                                    .opacity(badge.earned ? 1 : 0.39)
+                                    .overlay(alignment: .bottomTrailing) {
+                                        if history.count > 1 {
+                                            Text("×" + history.count.formatted())
+                                                .font(.system(size: 13, weight: .heavy, design: .rounded))
+                                                .monospacedDigit()
+                                                .foregroundStyle(.black)
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 2)
+                                                .background(.white, in: Capsule())
+                                                .overlay(Capsule().stroke(.black, lineWidth: 1.5))
+                                                .accessibilityHidden(true)
+                                        }
+                                    }
+                                Text(badge.title)
+                                    .font(.caption.weight(.semibold))
+                                    .multilineTextAlignment(.center)
+                                    .lineLimit(2, reservesSpace: true)
+                                    .foregroundStyle(.white.opacity(badge.earned ? 1 : 0.7))
+                            }
+                            .padding(.vertical, 5)
+                            .frame(maxWidth: .infinity)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(badge.title)
+                        .accessibilityValue(history.description)
+                        .accessibilityHint(badge.rule)
+                    }
+                }
+            }
+            .scrollBounceBehavior(.basedOnSize)
+            Text("Tap a badge to view it in 3D")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+        }
+        .task { await RewardStore.shared.checkWalkingEvents() }
+    }
+
+    private func sticker(_ badge: WalkingBadge) -> some View {
+        let art = badge.artwork
+        let shape = BadgeSeal(sides: art.sides)
+        return ZStack {
+            shape.fill(LinearGradient(colors: [art.top, art.bottom], startPoint: .topLeading, endPoint: .bottomTrailing))
+            shape.stroke(.white, style: StrokeStyle(lineWidth: 3, lineJoin: .round))
+            Circle().stroke(.white.opacity(0.48), lineWidth: 1).padding(9)
+            Image(systemName: art.symbol)
+                .font(.system(size: 28, weight: .bold))
+                .minimumScaleFactor(0.65)
+                .frame(maxWidth: 45)
+                .foregroundStyle(art.ink)
+                .shadow(color: .black.opacity(0.22), radius: 1, y: 2)
+            Image(systemName: "sparkle").font(.caption2.bold()).offset(x: 17, y: -17)
+        }
+        .frame(width: 68, height: 68)
+        .shadow(color: art.bottom.opacity(0.28), radius: 5, y: 3)
+        .padding(3)
     }
 }
 
@@ -91,7 +540,7 @@ private struct RewardsView: View {
                     }
                     Text(stats.countedToday ? "Today counts. You’ve exceeded 10,000 steps on \(stats.days.formatted()) days." :
                             "Reach 10,001 steps today to \(stats.streak == 0 ? "start" : "extend") your streak.")
-                    ForEach([7, 30, 100], id: \.self) { level in
+                    ForEach(WalkingLedger.milestones.keys.sorted(), id: \.self) { level in
                         HStack {
                             Text("\(level) days").frame(width: 78, alignment: .leading)
                             ProgressView(value: Double(min(level, stats.streak)), total: Double(level)).tint(.orange)
@@ -100,6 +549,20 @@ private struct RewardsView: View {
                     }
                 } footer: {
                     Text("Only days above 10,000 steps count toward your streak and lifetime days. Each milestone pays once per streak. Missing a day resets the streak. Your walking days and coins stay.")
+                }
+                Section {
+                    ForEach(WalkingLedger.milestones.keys.sorted(), id: \.self) { level in
+                        LabeledContent {
+                            Text(stats.awardsByMilestone[level, default: 0].formatted()).monospacedDigit()
+                        } label: {
+                            Label("\(level)-day streak", systemImage: "trophy.fill")
+                                .foregroundStyle(stats.awardsByMilestone[level] == nil ? Color.secondary : .purple)
+                        }
+                    }
+                } header: {
+                    Text("Streak milestones · \(stats.awards.formatted())")
+                } footer: {
+                    Text("Each streak earns one award at 7, 30 and 100 days. A new streak can earn them again.")
                 }
                 Section("Your coins") {
                     LabeledContent("Every 1,000 steps", value: "+\(stats.base.formatted())")

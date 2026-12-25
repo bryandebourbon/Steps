@@ -7,6 +7,9 @@ struct TodayScreen: View {
     @Environment(FriendStore.self) private var friends
     @Environment(AccountStore.self) private var account
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var showGroupSteps = false
+    @State private var selectedReward: RewardSelection?
     @State private var showFriends = false
     @AppStorage("steps.chart.showWeather") private var showWeather = true
     @State private var weather: WalkForecast.ChartConditions = .loading
@@ -147,23 +150,15 @@ struct TodayScreen: View {
                 .id(confettiID)
             }
         }
-        .coordinateSpace(name: "stepsScreen")
-        .overlay(alignment: .bottom) {
-            if case .ready = store.loadState, store.day != nil {
-                FriendFoldersRow(
-                    onEdit: {
-                        folderSheetID = friends.selectedFolderID
-                    },
-                    onAdd: {
-                        let folder = friends.addFolder()
-                        folderSheetID = folder.id
-                    }
-                )
-                .frame(maxWidth: .infinity)
-                .background(Color.black)
-                .zIndex(1000)
+        .accessibilityHidden(selectedReward != nil)
+        .overlay {
+            if let selectedReward {
+                RewardOverlay(selection: selectedReward, friends: friends) {
+                    self.selectedReward = nil
+                }
             }
         }
+        .coordinateSpace(name: "stepsScreen")
         .onPreferenceChange(TenKOriginKey.self) {
             tenKOrigin = $0
             celebrateTenKIfNeeded()
@@ -331,14 +326,15 @@ struct TodayScreen: View {
     }
 
     private func readyContent(_ day: WalkDay) -> some View {
-        GeometryReader { geo in
+        let social = store.usingSample ? nil : RewardStore.shared.socialCheck(for: day, friends: friends)
+        return GeometryReader { geo in
             let sixth = geo.size.height / 6
             let content = VStack(spacing: 0) {
                 header(for: day)
                     .padding(.top, 4)
                     .padding(.bottom, 3)
-                if viewingToday && !store.usingSample && day.source != .sample {
-                    RewardsRow(friends: friends)
+                if showGroupSteps {
+                    groupSteps.transition(.opacity)
                 }
                 if let note = friends.nudgeDeliveryNote {
                     Button(note) {
@@ -396,13 +392,10 @@ struct TodayScreen: View {
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                weekBars(chartHeight: (sixth + 22) * 0.8)
-                    .frame(height: (sixth + 22) * 0.8 + 26)
-                    .padding(.top, 20)
-                    .padding(.bottom, 14)
-                Color.clear
-                    .frame(height: 36.4)
-                    .allowsHitTesting(false)
+                weekBars(chartHeight: (sixth + 22) * 0.8, showStats: !store.usingSample && day.source != .sample)
+                    .frame(height: (sixth + 22) * 0.8 + 52)
+                    .padding(.top, 16)
+                    .padding(.bottom, 6)
             }
             .frame(width: geo.size.width, height: geo.size.height, alignment: .top)
 
@@ -438,6 +431,9 @@ struct TodayScreen: View {
                 await friends.ensureIdentity()
                 await syncOfficialProfile(includePhoto: false, force: true)
             }
+        }
+        .task(id: social) {
+            if let social { await RewardStore.shared.checkSocialAwards(social) }
         }
         .task(id: store.usingSample) {
             await reloadWeek()
@@ -630,12 +626,15 @@ struct TodayScreen: View {
         }
     }
 
-    private func weekBars(chartHeight: CGFloat) -> some View {
+    private func weekBars(chartHeight: CGFloat, showStats: Bool) -> some View {
         WeekBarChart(
             days: week.isEmpty ? WeekSteps.placeholder(length: WeekSteps.historyDays) : week,
             chartHeight: chartHeight,
             selected: selectedDate,
             friends: coloredWeekBars ? friendWeekMarks : [],
+            rewards: showStats ? $selectedReward : nil,
+            onEditGroup: { folderSheetID = $0 },
+            onAddFriend: openSearch,
             onSelect: selectDay
         )
         .padding(.horizontal, 16)
@@ -767,8 +766,52 @@ struct TodayScreen: View {
     }
 
     private var stepCount: some View {
-        StepCountLabel(text: Formatters.steps(shownSteps))
-            .layoutPriority(1)
+        Button {
+            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
+                showGroupSteps.toggle()
+            }
+        } label: {
+            StepCountLabel(text: Formatters.steps(shownSteps))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .layoutPriority(1)
+        .accessibilityLabel("\(Formatters.steps(shownSteps)) steps")
+        .accessibilityHint(showGroupSteps ? "Hide group step counts" : "Show group step counts")
+    }
+
+    private var groupSteps: some View {
+        let time = viewingToday ? store.scrubDate : pastScrub
+        return LazyVGrid(columns: [GridItem(.adaptive(minimum: 132), spacing: 12, alignment: .leading)],
+                         alignment: .leading, spacing: 5) {
+            stepEntry(name: "You", steps: shownSteps, color: Palette.actual)
+            ForEach(chartFriends) { friend in
+                let sample = friend.samples.last {
+                    StepGoal.possible($0.steps) && $0.date <= (time ?? .distantFuture)
+                }
+                stepEntry(name: friend.name.isEmpty ? "Friend" : friend.name,
+                          steps: sample?.steps, color: Palette.friendColor(friend.colorIndex))
+            }
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 6)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func stepEntry(name: String, steps: Int?, color: Color) -> some View {
+        HStack(spacing: 5) {
+            Circle().fill(color).frame(width: 7, height: 7)
+            Text(name).truncationMode(.tail)
+            Text(steps.map(Formatters.steps) ?? "–")
+                .monospacedDigit()
+                .layoutPriority(1)
+        }
+        .font(.system(size: 15, weight: .semibold))
+        .foregroundStyle(color)
+        .lineLimit(1)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(name)
+        .accessibilityValue(steps.map { "\(Formatters.steps($0)) steps" } ?? "No reading")
     }
 
     private func openAccount() {

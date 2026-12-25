@@ -15,6 +15,7 @@ enum WalkForecast {
         var snowInches: Double
         var code: Int
         var uvIndex: Int? = nil
+        var events: Set<ChartWeather>? = nil
 
         var sky: Sky {
             if code >= 95 { return .storm }
@@ -29,29 +30,80 @@ enum WalkForecast {
     }
 
     enum ChartWeather: String, CaseIterable, Codable {
-        case rain, snow, highUV
+        case storm, freezingRain, hail, rain, snow, wind, fog, heat, cold, highUV, alert
 
-        var label: String {
+        var presentation: (label: String, symbol: String, color: Color) {
             switch self {
-            case .rain: "Rain"
-            case .snow: "Snow"
-            case .highUV: "UV 6+"
+            case .storm: ("Thunderstorms", "cloud.bolt.rain.fill", .purple)
+            case .freezingRain: ("Freezing rain", "cloud.sleet.fill", .indigo)
+            case .hail: ("Hail", "cloud.hail.fill", .pink)
+            case .rain: ("Rain", "cloud.rain.fill", .blue)
+            case .snow: ("Snow", "cloud.snow.fill", .cyan)
+            case .wind: ("Strong winds", "wind", .yellow)
+            case .fog: ("Fog", "cloud.fog.fill", .gray)
+            case .heat: ("Extreme heat", "thermometer.sun.fill", .red)
+            case .cold: ("Extreme cold", "thermometer.snowflake", .teal)
+            case .highUV: ("UV 6+", "sun.max.fill", .orange)
+            case .alert: ("Weather alert", "exclamationmark.triangle.fill", .yellow)
             }
         }
 
-        var color: Color {
+        var label: String { presentation.label }
+        var symbol: String { presentation.symbol }
+        var color: Color { presentation.color }
+        var isPrecipitation: Bool {
             switch self {
-            case .rain: .blue
-            case .snow: .cyan
-            case .highUV: .orange
+            case .rain, .snow, .freezingRain, .hail: true
+            default: false
             }
+        }
+
+        static let coldThresholdF = -20
+
+        static func classify(_ condition: WeatherCondition, feels: Double, speed: Double,
+                             gust: Double, uv: Int, precipitation: Precipitation? = nil,
+                             wet: Bool = false) -> Set<Self> {
+            var result = Set<Self>()
+            switch condition {
+            case .thunderstorms, .strongStorms, .isolatedThunderstorms, .scatteredThunderstorms:
+                result.insert(.storm)
+            case .freezingRain, .freezingDrizzle: result.insert(.freezingRain)
+            case .hail: result.insert(.hail)
+            case .wintryMix: result.formUnion([.rain, .snow])
+            case .snow, .heavySnow, .flurries, .blowingSnow, .blizzard, .sunFlurries, .sleet: result.insert(.snow)
+            case .rain, .heavyRain, .drizzle, .sunShowers: result.insert(.rain)
+            case .foggy: result.insert(.fog)
+            case .windy, .hurricane, .tropicalStorm: result.insert(.wind)
+            case .hot: result.insert(.heat)
+            default: break
+            }
+            if !result.contains(where: { $0.isPrecipitation }) {
+                switch precipitation {
+                case .some(.hail): result.insert(.hail)
+                case .some(.snow), .some(.sleet): result.insert(.snow)
+                case .some(.mixed): result.formUnion([.rain, .snow])
+                case .some(.rain): result.insert(.rain)
+                default: if wet { result.insert(.rain) }
+                }
+            }
+            if feels >= 95 { result.insert(.heat) }
+            if feels <= Double(coldThresholdF) { result.insert(.cold) }
+            if speed >= 20 || gust >= 30 { result.insert(.wind) }
+            if uv >= 6 { result.insert(.highUV) }
+            return result
         }
 
         func includes(_ hour: Hour) -> Bool {
+            // Re-evaluate cached hours that were classified under the old cutoff.
+            if self != .cold, let events = hour.events { return events.contains(self) }
             switch self {
-            case .rain: hour.sky == .rain || hour.sky == .storm || hour.code == 68
-            case .snow: hour.sky == .snow || hour.code == 68
-            case .highUV: (hour.uvIndex ?? 0) >= 6
+            case .rain: return hour.sky == .rain || hour.code == 68
+            case .storm: return hour.sky == .storm
+            case .snow: return hour.sky == .snow || hour.code == 68
+            case .highUV: return (hour.uvIndex ?? 0) >= 6
+            case .heat: return hour.feelsLike >= 95
+            case .cold: return hour.feelsLike <= Double(Self.coldThresholdF)
+            default: return false
             }
         }
 
@@ -71,8 +123,15 @@ enum WalkForecast {
         }
     }
 
+    struct Advisory: Codable {
+        let source: String
+        let summary: String
+        let url: URL
+        let expires: Date
+    }
+
     enum ChartConditions {
-        case loading, locationNeeded, locationDenied, unavailable, loaded([Hour])
+        case loading, locationNeeded, locationDenied, unavailable, loaded([Hour], [Advisory])
     }
 
     @MainActor
@@ -82,7 +141,7 @@ enum WalkForecast {
             let hours = forecast.hours.filter {
                 $0.date < day.upperBound && $0.date.addingTimeInterval(3600) > day.lowerBound
             }
-            if !hours.isEmpty { return .loaded(hours) }
+            if !hours.isEmpty { return .loaded(hours, forecast.alerts.filter { $0.expires > Date() }) }
         }
         switch WalkPlace.shared.authorizationStatus {
         case .notDetermined: return .locationNeeded
@@ -334,12 +393,14 @@ enum WalkForecast {
     private struct Snapshot {
         var hours: [Hour]
         var heatDays: Set<String>
+        var alerts: [Advisory]
     }
 
     private struct Cache: Codable {
         var fetchedAt: Date
         var hours: [StoredHour]
         var heatDays: [String]?
+        var alerts: [Advisory]?
     }
 
     private struct StoredHour: Codable {
@@ -350,6 +411,7 @@ enum WalkForecast {
         var code: Int
         var feels: Double?
         var uvIndex: Int?
+        var events: Set<ChartWeather>?
     }
 
     @MainActor
@@ -361,7 +423,7 @@ enum WalkForecast {
     private static func load(prompt: Bool, forceRefresh: Bool = false, background: Bool = false) async -> Snapshot? {
         if !forceRefresh, let cached = readCache(),
            cached.heatDays != nil,
-           cached.hours.first?.uvIndex != nil,
+           cached.hours.first?.events != nil,
            Calendar.current.isDateInToday(cached.fetchedAt),
            Date().timeIntervalSince(cached.fetchedAt) < 30 * 60 {
             let saved = snapshot(from: cached)
@@ -383,10 +445,10 @@ enum WalkForecast {
                     snowInches: $0.snowInches,
                     code: $0.code,
                     feels: $0.feelsLike,
-                    uvIndex: $0.uvIndex
+                    uvIndex: $0.uvIndex, events: $0.events
                 )
             },
-            heatDays: Array(fresh.heatDays)
+            heatDays: Array(fresh.heatDays), alerts: fresh.alerts
         )
         if let data = try? JSONEncoder().encode(stored) {
             UserDefaults.standard.set(data, forKey: cacheKey)
@@ -403,12 +465,12 @@ enum WalkForecast {
             precipChance: stored.precip,
             snowInches: stored.snowInches,
             code: stored.code,
-            uvIndex: stored.uvIndex
+            uvIndex: stored.uvIndex, events: stored.events
         )
     }
 
     private static func snapshot(from cached: Cache) -> Snapshot {
-        Snapshot(hours: cached.hours.map(hour), heatDays: Set(cached.heatDays ?? []))
+        Snapshot(hours: cached.hours.map(hour), heatDays: Set(cached.heatDays ?? []), alerts: cached.alerts ?? [])
     }
 
     private static func readCache() -> Cache? {
@@ -435,25 +497,26 @@ enum WalkForecast {
                 including: .hourly(startDate: start, endDate: end),
                 .alerts, .current
             )
-            if !Task.isCancelled {
-                let current = fetched.2
-                var kinds = Set<ChartWeather>()
-                switch current.condition {
-                case .wintryMix: kinds = [.rain, .snow]
-                case .snow, .heavySnow, .flurries, .blizzard, .sunFlurries, .sleet, .hail:
-                    kinds.insert(.snow)
-                case .rain, .heavyRain, .drizzle, .sunShowers, .freezingRain, .freezingDrizzle:
-                    kinds.insert(.rain)
-                default:
-                    if current.precipitationIntensity.value > 0 { kinds.insert(.rain) }
-                }
-                if current.uvIndex.value >= 6 { kinds.insert(.highUV) }
-                await StationHistory.shared.recordCurrent(kinds, at: current.date)
+            let alerts = (fetched.1 ?? []).filter { $0.metadata.expirationDate > Date() }.map {
+                Advisory(source: $0.source, summary: $0.summary, url: $0.detailsURL, expires: $0.metadata.expirationDate)
             }
-            return Snapshot(
-                hours: fetched.0.forecast.map(hour(from:)),
-                heatDays: heatDays(from: fetched.1 ?? [])
-            )
+            let current = fetched.2
+            var kinds = ChartWeather.classify(current.condition,
+                feels: current.apparentTemperature.converted(to: .fahrenheit).value,
+                speed: current.wind.speed.converted(to: .milesPerHour).value,
+                gust: current.wind.gust?.converted(to: .milesPerHour).value ?? 0,
+                uv: current.uvIndex.value, wet: current.precipitationIntensity.value > 0)
+            if !Task.isCancelled {
+                var observed = kinds
+                if !alerts.isEmpty { observed.insert(.alert) }
+                await StationHistory.shared.recordCurrent(observed, at: current.date)
+            }
+            var hours = fetched.0.forecast.map(hour(from:))
+            if let i = hours.firstIndex(where: { $0.date <= current.date && current.date < $0.date.addingTimeInterval(3600) }) {
+                kinds.formUnion(hours[i].events ?? [])
+                hours[i].events = kinds
+            }
+            return Snapshot(hours: hours, heatDays: heatDays(from: fetched.1 ?? []), alerts: alerts)
         } catch {
             // Attribution can succeed while hourly is denied or offline. Keep any recent cache.
             return nil
@@ -490,7 +553,13 @@ enum WalkForecast {
             precipChance: code == 0 ? chance : max(chance, 40),
             snowInches: snow,
             code: code,
-            uvIndex: sample.uvIndex.value
+            uvIndex: sample.uvIndex.value,
+            events: ChartWeather.classify(sample.condition,
+                feels: sample.apparentTemperature.converted(to: .fahrenheit).value,
+                speed: sample.wind.speed.converted(to: .milesPerHour).value,
+                gust: sample.wind.gust?.converted(to: .milesPerHour).value ?? 0,
+                uv: sample.uvIndex.value, precipitation: sample.precipitation, wet: chance >= 40)
+                .union(snow >= 0.05 ? [.snow] : [])
         )
     }
 
@@ -542,7 +611,7 @@ enum WeatherWalkWarnings {
         var events: [Date: [String]] = [:]
         if enabled && permitted {
             let bounds = Calendar.current.startOfDay(for: now)..<horizon
-            for kind in WalkForecast.ChartWeather.allCases {
+            for kind in [WalkForecast.ChartWeather.rain, .snow, .highUV] {
                 for interval in kind.intervals(in: hours, day: bounds) {
                     guard interval.lowerBound > now else { continue }
                     let name = kind == .highUV ? "high UV" : kind.label.lowercased()
@@ -592,7 +661,7 @@ enum WeatherWalkWarnings {
             let kinds = WalkForecast.ChartWeather.allCases
             guard !kinds.contains(where: { $0.includes(next) }) else { continue }
             let ending = kinds.filter { $0.includes(previous) }
-            guard !ending.isEmpty else { continue }
+            guard ending.contains(where: { $0 == .rain || $0 == .snow || $0 == .highUV }) else { continue }
 
             let subject: String
             switch ending {

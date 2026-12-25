@@ -23,7 +23,28 @@ struct WalkingWeather: Codable, Equatable {
         }
     }
 
-    let windows: [Window]
+    // Keep older clients able to decode the same private record.
+    private let legacyWindows: [Window]
+    private let additionalWindows: [Window]?
+    private enum CodingKeys: String, CodingKey {
+        case legacyWindows = "windows", additionalWindows, missingHours, sampledHours
+    }
+
+    var windows: [Window] {
+        (legacyWindows + (additionalWindows ?? [])).sorted {
+            $0.start == $1.start ? $0.kind.rawValue < $1.kind.rawValue : $0.start < $1.start
+        }
+    }
+
+    init(windows: [Window], missingHours: Int, sampledHours: UInt32? = nil) {
+        let original: Set<WalkForecast.ChartWeather> = [.rain, .snow, .highUV]
+        legacyWindows = windows.filter { original.contains($0.kind) }
+        let extra = windows.filter { !original.contains($0.kind) }
+        additionalWindows = extra.isEmpty ? nil : extra
+        self.missingHours = missingHours
+        self.sampledHours = sampledHours
+    }
+
     let missingHours: Int
     // A bit per sampled hour, including repeated hours on the fall clock change.
     // Older station records have no mask.
@@ -66,15 +87,15 @@ struct WalkingWeather: Codable, Equatable {
         return merged.sorted { $0.start < $1.start }
     }
 
-    var isWet: Bool { windows.contains { $0.kind != .highUV } }
+    var isWet: Bool { windows.contains { $0.kind.isPrecipitation } }
     var label: String {
-        let text = windows.isEmpty ? "No rain or snow reported" : windows.map(\.label).joined(separator: " · ")
+        let text = windows.isEmpty ? (sampledHours == nil ? "No rain or snow reported" : "No significant conditions recorded") : windows.map(\.label).joined(separator: " · ")
         return missingHours > 0 ? text + " · Partial" : text
     }
     var symbol: String {
-        if windows.contains(where: { $0.kind == .snow }) { return "cloud.snow" }
-        if isWet { return "cloud.rain" }
-        return windows.isEmpty ? "cloud.sun" : "sun.max"
+        let kinds = Set(windows.map(\.kind))
+        if kinds.contains(.alert) { return WalkForecast.ChartWeather.alert.symbol }
+        return WalkForecast.ChartWeather.allCases.first(where: kinds.contains)?.symbol ?? "cloud.sun"
     }
 
     typealias Journal = [String: WalkingWeather]
@@ -105,6 +126,27 @@ struct WalkingWeather: Codable, Equatable {
             wet = entries.filter { $0.condition.isWet }.map { $0.day.steps }
         }
 
+        func steps(for kind: WalkForecast.ChartWeather) -> [Int] {
+            entries.compactMap { entry in
+                entry.condition.windows.contains { $0.kind == kind } ? entry.day.steps : nil
+            }
+        }
+
+        func comparison(for kind: WalkForecast.ChartWeather) -> String? {
+            let values = steps(for: kind)
+            let others = entries.compactMap { entry -> Int? in
+                let day = entry.condition
+                guard day.sampledHours != nil, day.missingHours == 0,
+                      !day.windows.contains(where: { $0.kind == kind }) else { return nil }
+                return entry.day.steps
+            }
+            guard values.count >= 3, others.count >= 3,
+                  let a = Self.mean(values), let b = Self.mean(others) else { return nil }
+            let gap = abs(a - b)
+            if gap <= max(a, b) / 20 { return "Within 5% of days without this condition." }
+            return "\(gap.formatted()) \(a > b ? "more" : "fewer") steps than on days without this condition."
+        }
+
         static func mean(_ values: [Int]) -> Int? {
             guard !values.isEmpty else { return nil }
             return Int((Double(values.reduce(0, +)) / Double(values.count)).rounded())
@@ -113,14 +155,14 @@ struct WalkingWeather: Codable, Equatable {
         var insight: String {
             guard dry.count >= 3, wet.count >= 3,
                   let d = Self.mean(dry), let w = Self.mean(wet) else {
-                return "Compare your steps after 3 dry days and 3 days with rain or snow reported."
+                return "Compare your steps after 3 dry days and 3 days with precipitation reported."
             }
             let gap = abs(d - w)
             if gap <= max(d, w) / 20 {
                 return "Your averages are within 5% of each other. You’re keeping a steady pace in different weather."
             }
             if w > d {
-                return "You averaged \(gap.formatted()) more steps on days with rain or snow reported. What helped you keep moving?"
+                return "You averaged \(gap.formatted()) more steps on days with precipitation reported. What helped you keep moving?"
             }
             return "You averaged \(gap.formatted()) more steps on dry days. Next rainy day, try a short indoor walk after lunch."
         }

@@ -68,11 +68,26 @@ private struct WeatherHistorySheet: View {
                 Section {
                     Text(summary.insight).font(.headline)
                     average("Dry", "cloud.sun", summary.dry)
-                    average("Rain or snow", "cloud.rain", summary.wet)
+                    average("Precipitation", "cloud.rain", summary.wet)
                 } header: {
                     Text("Last 30 days · average steps")
                 } footer: {
                     Text("Averages use completed days with recorded steps. Partial days without reported precipitation are excluded. These patterns can reflect your schedule as well as the weather.")
+                }
+                if !summary.entries.isEmpty {
+                    Section("Steps by condition") {
+                        ForEach(WalkForecast.ChartWeather.allCases, id: \.self) { kind in
+                            let steps = summary.steps(for: kind)
+                            if !steps.isEmpty {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    average(kind.label, kind.symbol, steps, color: kind.color)
+                                    if let comparison = summary.comparison(for: kind) {
+                                        Text(comparison).font(.caption).foregroundStyle(.secondary)
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
                 Section {
                     if summary.entries.isEmpty {
@@ -91,7 +106,9 @@ private struct WeatherHistorySheet: View {
                                     Text(entry.day.date.formatted(.dateTime.weekday().month().day()))
                                     Text(entry.condition.label + (entry.condition.sampledHours == nil ? " · Station" : " · Apple Weather"))
                                 } icon: {
-                                    Image(systemName: entry.condition.symbol).foregroundStyle(.cyan)
+                                    Image(systemName: entry.condition.symbol)
+                                        .foregroundStyle(entry.condition.symbol == WalkForecast.ChartWeather.wind.symbol
+                                            ? WalkForecast.ChartWeather.wind.color : Color.cyan)
                                 }
                             }
                         }
@@ -106,6 +123,12 @@ private struct WeatherHistorySheet: View {
                         Link("Iowa Environmental Mesonet · METAR", destination: URL(string: "https://mesonet.agron.iastate.edu/request/download.phtml")!)
                     }
                 }
+                Section("How conditions are counted") {
+                    Text("Heat and cold use feels-like temperatures of 95°F or above and \(WalkForecast.ChartWeather.coldThresholdF)°F or below. Strong winds include sustained winds of 20 mph or gusts of 30 mph. Apple Weather can also flag hot or windy conditions.")
+                    Text("One day can appear under several conditions. Comparisons need three days with that condition and three fully sampled days without it. Forecasts aren’t counted as observations.")
+                }
+                .font(.footnote)
+                .foregroundStyle(.secondary)
             }
             .sheet(isPresented: $choosing) { StationChooser() }
             .onAppear { history.sync() }
@@ -116,7 +139,7 @@ private struct WeatherHistorySheet: View {
         .preferredColorScheme(.dark)
     }
 
-    private func average(_ title: String, _ symbol: String, _ values: [Int]) -> some View {
+    private func average(_ title: String, _ symbol: String, _ values: [Int], color: Color = .cyan) -> some View {
         LabeledContent {
             Text(WalkingWeather.Summary.mean(values)?.formatted() ?? "—").monospacedDigit()
         } label: {
@@ -124,7 +147,7 @@ private struct WeatherHistorySheet: View {
                 Text(title)
                 Text(values.count == 1 ? "1 day" : "\(values.count) days")
             } icon: {
-                Image(systemName: symbol).foregroundStyle(.cyan)
+                Image(systemName: symbol).foregroundStyle(color)
             }
         }
     }

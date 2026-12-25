@@ -80,16 +80,21 @@ struct ProgressChartView: View {
     private var portraitSize: CGFloat { CGFloat(portraitDiameter) }
     private var plotLineWidth: CGFloat { CGFloat(lineWidth) }
 
-    // Keep the time domain fixed while scrubbing and include newer friend readings.
+    @State private var plotWidth: CGFloat = 0
+
+    // The last reading moves the marker, never the end of the calendar day.
     private var chartEnd: Date {
         guard !day.points.isEmpty else { return day.endOfDay }
         let start = day.startOfDay
         let latest = max(day.points.last?.date ?? start, friends.compactMap { $0.samples.last?.date }.max() ?? start)
-        return min(day.endOfDay, max(start.addingTimeInterval(1), latest))
+        let limit = Calendar.current.isDateInToday(day.date) ? Date() : day.endOfDay
+        return min(limit, max(start, latest))
     }
 
     private var portraitRoom: CGFloat {
-        PortraitPlacement.span + (portraitSize + max(2, photoBorder)) * 1.5 + 4
+        let room = PortraitLayout.span + (portraitSize + max(2, photoBorder)) * 1.5 + 4
+        return DayPlot.padding(width: plotWidth, room: room, start: day.startOfDay,
+                               end: day.endOfDay, marker: chartEnd)
     }
 
     private var focus: TrackPoint? {
@@ -126,40 +131,13 @@ struct ProgressChartView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            if let weatherDays {
-                if let weather, case .loaded = weather {
-                    WeatherHistoryButton(days: weatherDays, select: onWeatherDay) {
-                        HStack(spacing: 6) {
-                            weatherSummary(weather)
-                            TodaySummaryRow.chevron
-                        }
-                        .frame(maxWidth: .infinity, minHeight: TodaySummaryRow.height, alignment: .leading)
-                    }
-                } else if let weather {
-                    HStack {
-                        weatherSummary(weather)
-                        Spacer()
-                        WeatherHistoryButton(days: weatherDays, select: onWeatherDay) {
-                            Image(systemName: "chart.bar")
-                                .frame(width: 44, height: TodaySummaryRow.height)
-                                .accessibilityLabel("Weather history")
-                        }
-                    }
-                } else {
-                    let condition = StationHistory.shared.journal[WalkForecast.dayKey(day.date)]
-                    WeatherHistoryButton(days: weatherDays, select: onWeatherDay) {
-                        HStack(spacing: 6) {
-                            Label(condition?.label ?? "Weather history", systemImage: condition?.symbol ?? "cloud")
-                            Spacer(minLength: 0)
-                            TodaySummaryRow.chevron
-                        }
-                        .labelStyle(TodaySummaryRow.WeatherLabel())
-                        .font(TodaySummaryRow.font)
-                        .frame(maxWidth: .infinity, minHeight: TodaySummaryRow.height, alignment: .leading)
-                    }
+            if weatherDays != nil || weather != nil {
+                ViewThatFits(in: .vertical) {
+                    weatherPanel.fixedSize(horizontal: false, vertical: true)
+                    ScrollView { weatherPanel }
                 }
-            } else if let weather {
-                weatherSummary(weather)
+                .frame(maxHeight: 142, alignment: .top)
+                .fixedSize(horizontal: false, vertical: true)
             }
 
             chart
@@ -195,6 +173,74 @@ struct ProgressChartView: View {
         }
     }
 
+    private var chartAlerts: [WalkForecast.Advisory] {
+        guard case let .loaded(_, alerts) = weather else { return [] }
+        let now = Date()
+        return alerts.filter {
+            $0.expires > now && !$0.summary.localizedCaseInsensitiveContains("special weather statement")
+        }
+    }
+
+    private var weatherPanel: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            ForEach(Array(chartAlerts.enumerated()), id: \.offset) { _, alert in
+                Link(destination: alert.url) {
+                    Label {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(verbatim: alert.summary).font(TodaySummaryRow.font)
+                            Text(verbatim: alert.source).font(.caption)
+                        }
+                        .fixedSize(horizontal: false, vertical: true)
+                    } icon: {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                    }
+                    .foregroundStyle(.yellow)
+                    .labelStyle(TodaySummaryRow.WeatherLabel())
+                }
+                .accessibilityHint("Open the official alert details in Apple Weather")
+            }
+            if !weatherBands.isEmpty {
+                if weatherRefreshFailed {
+                    Text("Refresh failed · showing saved forecast").font(.caption)
+                }
+            } else if let weatherDays {
+                if let weather, case .loaded = weather {
+                    WeatherHistoryButton(days: weatherDays, select: onWeatherDay) {
+                        HStack(spacing: 6) {
+                            weatherSummary(weather)
+                            TodaySummaryRow.chevron
+                        }
+                        .frame(maxWidth: .infinity, minHeight: TodaySummaryRow.height, alignment: .leading)
+                    }
+                } else if let weather {
+                    HStack {
+                        weatherSummary(weather)
+                        Spacer()
+                        WeatherHistoryButton(days: weatherDays, select: onWeatherDay) {
+                            Image(systemName: "chart.bar")
+                                .frame(width: 44, height: TodaySummaryRow.height)
+                                .accessibilityLabel("Weather history")
+                        }
+                    }
+                } else {
+                    let condition = StationHistory.shared.journal[WalkForecast.dayKey(day.date)]
+                    WeatherHistoryButton(days: weatherDays, select: onWeatherDay) {
+                        HStack(spacing: 6) {
+                            Label(condition?.label ?? "Weather history", systemImage: condition?.symbol ?? "cloud")
+                            Spacer(minLength: 0)
+                            TodaySummaryRow.chevron
+                        }
+                        .labelStyle(TodaySummaryRow.WeatherLabel())
+                        .font(TodaySummaryRow.font)
+                        .frame(maxWidth: .infinity, minHeight: TodaySummaryRow.height, alignment: .leading)
+                    }
+                }
+            } else if let weather {
+                weatherSummary(weather)
+            }
+        }
+    }
+
     private func weatherSummary(_ weather: WalkForecast.ChartConditions) -> some View {
         FlowRow(spacing: 8, lineSpacing: 4) {
             switch weather {
@@ -212,11 +258,11 @@ struct ProgressChartView: View {
                 Button("Weather unavailable · Retry", systemImage: "arrow.clockwise", action: onWeatherRetry)
             case .loaded:
                 if weatherBands.isEmpty {
-                    Label("No rain, snow, or high UV today", systemImage: "cloud.sun")
-                }
-                ForEach(weatherBands, id: \.kind) { band in
-                    Label(band.kind.label, systemImage: "rectangle.fill")
-                        .foregroundStyle(band.kind.color)
+                    if !chartAlerts.isEmpty {
+                        Label("Weather history", systemImage: "chart.bar")
+                    } else {
+                        Label("No significant conditions forecast today", systemImage: "cloud.sun")
+                    }
                 }
                 if weatherRefreshFailed { Text("Refresh failed · showing saved forecast") }
             }
@@ -234,7 +280,7 @@ struct ProgressChartView: View {
                 return ranges.isEmpty ? nil : (kind, ranges)
             }
         }
-        guard case let .loaded(weatherHours) = weather, day.startOfDay < day.endOfDay else { return [] }
+        guard case let .loaded(weatherHours, _) = weather, day.startOfDay < day.endOfDay else { return [] }
         let bounds = day.startOfDay..<day.endOfDay
         return WalkForecast.ChartWeather.allCases.compactMap { kind in
             let intervals = kind.intervals(in: weatherHours, day: bounds)
@@ -242,63 +288,86 @@ struct ProgressChartView: View {
         }
     }
 
-    // The summary still uses the full forecast. Only draw elapsed time on the chart.
-    private var plottedWeather: [(kind: WalkForecast.ChartWeather, intervals: [Range<Date>])] {
-        let bounds = day.startOfDay..<chartEnd
-        return weatherBands.map { band in
-            (band.kind, band.intervals.map { $0.clamped(to: bounds) }.filter { !$0.isEmpty })
+    private struct WeatherTag: Identifiable {
+        let kind: WalkForecast.ChartWeather
+        let interval: Range<Date>
+        let text: String
+        let position: CGPoint
+        var id: String { kind.rawValue + "-" + String(interval.lowerBound.timeIntervalSince1970) }
+    }
+
+    private func weatherTimes(proxy: ChartProxy, plot: CGRect) -> some View {
+        let font = UIFont.monospacedDigitSystemFont(ofSize: 11, weight: .semibold)
+        let now = Date()
+        let windows = weatherBands.flatMap { band in
+            band.intervals.map { (kind: band.kind, interval: $0) }
+        }.sorted { lhs, rhs in
+            let past = lhs.interval.upperBound <= now
+            if past != (rhs.interval.upperBound <= now) { return !past }
+            return lhs.interval.lowerBound < rhs.interval.lowerBound
+        }
+        let right = proxy.position(forX: day.endOfDay) ?? plot.width
+        var layout = WeatherTagLayout(width: min(right, plot.width), height: plot.height)
+        var tags: [WeatherTag] = []
+        for (kind, interval) in windows {
+            guard let start = proxy.position(forX: interval.lowerBound),
+                  let end = proxy.position(forX: interval.upperBound) else { continue }
+            let summary = DayPlot.summary(kind.label, intervals: [interval], now: now, end: day.endOfDay)
+            // On a narrow chart keep the colored icon and time even if the name won't fit.
+            for text in [summary, DayPlot.windowText(interval, end: day.endOfDay)] {
+                let width = ceil((text as NSString).size(withAttributes: [.font: font]).width) + 30
+                guard let point = layout.place(center: (start + end) / 2, labelWidth: width) else { continue }
+                tags.append(WeatherTag(kind: kind, interval: interval, text: text,
+                                       position: CGPoint(x: plot.minX + point.x, y: plot.minY + point.y)))
+                break
+            }
+        }
+        return ForEach(tags) { tag in
+            Group {
+                if let weatherDays {
+                    WeatherHistoryButton(days: weatherDays, select: onWeatherDay) {
+                        weatherTag(tag)
+                    }
+                } else {
+                    weatherTag(tag).allowsHitTesting(false)
+                }
+            }
+            .position(tag.position)
         }
     }
 
-    private func rainTimes(proxy: ChartProxy, plot: CGRect) -> some View {
-        let intervals = weatherBands.first { $0.kind == .rain }?.intervals ?? []
-        let font = UIFont.monospacedDigitSystemFont(ofSize: 11, weight: .semibold)
-        var rowEnds: [CGFloat] = []
-        let labels = intervals.compactMap { interval -> (Date, String, CGFloat, CGFloat)? in
-            guard interval.lowerBound < chartEnd, let start = proxy.position(forX: interval.lowerBound),
-                  let end = proxy.position(forX: min(chartEnd, interval.upperBound)) else { return nil }
-            func time(_ date: Date) -> String {
-                if date == day.endOfDay { return "midnight" }
-                return date.formatted(date: .omitted, time: .shortened)
-            }
-            let label = "\(time(interval.lowerBound))–\(time(interval.upperBound))"
-            let width = ceil((label as NSString).size(withAttributes: [.font: font]).width) + 8
-            let left = min(max(0, (start + end - width) / 2), max(0, plot.width - portraitRoom - width))
-            let row = rowEnds.firstIndex { $0 + 4 <= left } ?? rowEnds.count
-            if row == rowEnds.count { rowEnds.append(0) }
-            rowEnds[row] = left + width
-            return (interval.lowerBound, label, plot.minX + left + width / 2, plot.minY + 13 + CGFloat(row) * 20)
-        }
-        return ForEach(labels, id: \.0) { item in
-            Text(verbatim: item.1)
-                .font(Font(font))
+    private func weatherTag(_ tag: WeatherTag) -> some View {
+        HStack(spacing: 4) {
+            Image(systemName: tag.kind.symbol)
+                .resizable().scaledToFit().frame(width: 15, height: 13)
+                .foregroundStyle(tag.kind.color)
+                .accessibilityHidden(true)
+            Text(verbatim: tag.text)
+                .font(.system(size: 11, weight: .semibold).monospacedDigit())
                 .foregroundStyle(.white)
-                .padding(.horizontal, 4)
-                .padding(.vertical, 2)
-                .background(.black.opacity(0.65), in: RoundedRectangle(cornerRadius: 4))
-                .fixedSize()
-                .position(x: item.2, y: item.3)
         }
+        .padding(.horizontal, 5)
+        .padding(.vertical, 3)
+        .background(.black.opacity(0.78), in: RoundedRectangle(cornerRadius: 5))
+        .fixedSize()
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(DayPlot.summary(tag.kind.label, intervals: [tag.interval], now: Date(), end: day.endOfDay))
     }
 
     private var chart: some View {
         let counts = [day.stats.steps] + day.points.map(\.cumulativeSteps) + friends.flatMap { $0.samples.map(\.steps) }
         let scale = StepChartScale(counts)
         let end = chartEnd
-        var average = day.average.filter { $0.date < end }
-        if !day.average.isEmpty {
-            average.append(AverageSample(id: -1, date: end, steps: day.averageSteps(at: end)))
-        }
         return Chart {
-            ForEach(plottedWeather, id: \.kind) { band in
+            ForEach(weatherBands, id: \.kind) { band in
                 ForEach(band.intervals, id: \.lowerBound) { interval in
                     RectangleMark(
                         xStart: .value("Weather starts", interval.lowerBound),
                         xEnd: .value("Weather ends", interval.upperBound),
-                        yStart: .value("Band bottom", band.kind == .highUV ? scale.ceiling * 9 / 10 : 0),
+                        yStart: .value("Band bottom", 0.0),
                         yEnd: .value("Band top", scale.ceiling)
                     )
-                    .foregroundStyle(band.kind.color.opacity(band.kind == .highUV ? 0.45 : 0.24))
+                    .foregroundStyle(band.kind.color.opacity(band.kind.isPrecipitation ? 0.20 : 0.15))
                     .accessibilityLabel(band.kind.label)
                     .accessibilityValue(
                         "\(interval.lowerBound.formatted(date: .omitted, time: .shortened)) to \(interval.upperBound.formatted(date: .omitted, time: .shortened))"
@@ -319,7 +388,8 @@ struct ProgressChartView: View {
                 }
             }
 
-            ForEach(average) { sample in
+            // The historical baseline spans the full day, even beyond the live marker.
+            ForEach(day.average) { sample in
                 LineMark(
                     x: .value("Time", sample.date),
                     y: .value("Average steps", sample.steps),
@@ -352,7 +422,7 @@ struct ProgressChartView: View {
                 .symbolSize(36)
             }
         }
-        .chartXScale(domain: day.startOfDay...end,
+        .chartXScale(domain: day.startOfDay...day.endOfDay,
                      range: .plotDimension(startPadding: 0, endPadding: portraitRoom))
         .chartYScale(domain: 0...scale.ceiling)
         .chartXAxis(.hidden)
@@ -383,6 +453,7 @@ struct ProgressChartView: View {
         ])
         .chartPlotStyle { plot in
             plot.background(Color.clear).clipped()
+                .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { plotWidth = $0 }
         }
         .overlay(alignment: .topLeading) {
             if let focus, scrubDate != nil {
@@ -424,9 +495,7 @@ struct ProgressChartView: View {
                 onTap: clearSelection
                     )
                     if let plotAnchor = proxy.plotFrame {
-                        rainTimes(proxy: proxy, plot: geo[plotAnchor])
-                            .allowsHitTesting(false)
-                            .accessibilityHidden(true)
+                        weatherTimes(proxy: proxy, plot: geo[plotAnchor])
                         personMarks(proxy: proxy, plot: geo[plotAnchor], canvas: geo.size)
                     }
                 }
@@ -496,10 +565,31 @@ struct ProgressChartView: View {
         return spots
     }
 
+    private func portraitLayout(_ visible: [FriendCurve], own: (date: Date, steps: Int)?,
+                                proxy: ChartProxy, plot: CGRect) -> PortraitLayout {
+        var targets: [PortraitLayout.Target] = []
+        func append(_ id: String, _ date: Date, _ steps: Int) {
+            guard let spot = proxy.position(for: (x: date, y: steps)) else { return }
+            let point = CGPoint(x: plot.minX + spot.x, y: plot.minY + spot.y)
+            targets.append(.init(id: id, point: point, selected: selectedPerson == id))
+        }
+        for friend in visible where portraits[friend.id] != nil && !friend.name.isEmpty {
+            if let sample = friend.samples.last { append(friend.id, sample.date, sample.steps) }
+        }
+        if let own, userPhoto != nil || RewardStore.shared.equipped.contains(.halo) || myBadges != ReactionBadges() {
+            append(youID, own.date, own.steps)
+        }
+        return PortraitLayout(targets: targets, plot: plot, size: portraitSize, border: max(2, photoBorder))
+    }
+
     @ViewBuilder
     private func friendMarks(proxy: ChartProxy, plot: CGRect, canvas: CGSize) -> some View {
+        let visible = shownFriends
+        let own = yourSamples.last
+        let layout = portraitLayout(visible, own: own, proxy: proxy, plot: plot)
+        let portraitSize = layout.diameter
         ZStack(alignment: .topLeading) {
-            ForEach(shownFriends) { friend in
+            ForEach(visible) { friend in
             if let sample = friend.samples.last, !friend.name.isEmpty,
                let plotPoint = proxy.position(for: (x: sample.date, y: sample.steps)) {
                 let x = plot.minX + plotPoint.x
@@ -527,7 +617,7 @@ struct ProgressChartView: View {
                         canNudge: true,
                         x: x,
                         y: y,
-                        isAvatar: true
+                        layout: layout
                     ) {
                         PlotPortrait(
                             image: photo,
@@ -536,7 +626,6 @@ struct ProgressChartView: View {
                             borderWidth: photoBorder
                         )
                     }
-                    .animation(.spring(response: 0.28, dampingFraction: 0.82), value: portraitDiameter)
                 } else {
                     let placed = FriendPlotLabel.placement(name: friend.name, fontSize: 12, x: x, plot: plot)
                     selectableMark(
@@ -561,7 +650,7 @@ struct ProgressChartView: View {
                 }
             }
         }
-        if let point = yourSamples.last,
+        if let point = own,
            let plotPoint = proxy.position(for: (x: point.date, y: point.steps)) {
             let x = plot.minX + plotPoint.x
             let y = plot.minY + plotPoint.y
@@ -578,7 +667,7 @@ struct ProgressChartView: View {
                     canNudge: false,
                     x: x,
                     y: y,
-                    isAvatar: true,
+                    layout: layout,
                     onAccount: onHoldYou
                 ) {
                     PlotPortrait(
@@ -588,7 +677,6 @@ struct ProgressChartView: View {
                         borderWidth: RewardStore.shared.equipped.contains(.halo) ? max(2, photoBorder) : photoBorder
                     )
                 }
-                .animation(.spring(response: 0.28, dampingFraction: 0.82), value: portraitDiameter)
             } else if RewardStore.shared.equipped.contains(.halo) || myBadges != ReactionBadges() {
                 let ring: Color = RewardStore.shared.equipped.contains(.halo) ? .yellow : .white
                 selectableMark(
@@ -596,7 +684,7 @@ struct ProgressChartView: View {
                     id: youID, name: name, steps: point.steps, color: ring, selected: selected,
                     canNudge: false,
                     x: x,
-                    y: y, isAvatar: true, onAccount: onHoldYou
+                    y: y, layout: layout, onAccount: onHoldYou
                 ) {
                     FaceAvatar(image: nil, name: name, size: portraitSize)
                         .background(.black, in: Circle())
@@ -640,17 +728,19 @@ struct ProgressChartView: View {
         selected: Bool,
         canNudge: Bool,
         x pointX: CGFloat,
-        y: CGFloat,
-        isAvatar: Bool = false,
+        y pointY: CGFloat,
+        layout: PortraitLayout? = nil,
         onAccount: (() -> Void)? = nil,
         @ViewBuilder mark: @escaping () -> Mark
     ) -> some View {
         let badges = id == youID ? myBadges : sentBadges(id)
         let border = id == youID && (userPhoto == nil || RewardStore.shared.equipped.contains(.halo))
             ? max(2, photoBorder) : photoBorder
-        let placement = PortraitPlacement(point: pointX, diameter: portraitSize,
-                                          border: border, selected: selected)
-        let x = isAvatar ? placement.center : pointX
+        let isAvatar = layout != nil
+        let portraitSize = layout?.diameter ?? self.portraitSize
+        let center = layout?.centers[id] ?? CGPoint(x: pointX, y: pointY)
+        let x = center.x
+        let y = center.y
         let radius = isAvatar ? (portraitSize + border) * 0.75 : 16
         return SelectablePlotMark(
             name: name,
@@ -668,11 +758,19 @@ struct ProgressChartView: View {
         )
         .background {
             if isAvatar {
-                Capsule()
-                    .fill(color)
-                    .frame(width: PortraitPlacement.dashWidth, height: dashThickness)
-                    .offset(x: placement.dashOffset)
-                    .allowsHitTesting(false)
+                GeometryReader { geo in
+                    let mid = CGPoint(x: geo.size.width / 2, y: geo.size.height / 2)
+                    let start = CGPoint(x: mid.x + pointX - x, y: mid.y + pointY - y)
+                    let edge = mid.x - (portraitSize + border) * (selected ? 0.75 : 0.5)
+                    Path { path in
+                        path.move(to: start)
+                        path.addLine(to: CGPoint(x: edge - PortraitLayout.span + 6, y: start.y))
+                        path.addLine(to: CGPoint(x: edge - 4, y: mid.y))
+                    }
+                    .stroke(color, style: StrokeStyle(lineWidth: dashThickness, lineCap: .round, lineJoin: .round))
+                    Circle().fill(color).frame(width: 6, height: 6).position(start)
+                }
+                .allowsHitTesting(false)
             }
         }
         .overlay {
@@ -1367,7 +1465,6 @@ private struct SelectablePlotMark<Mark: View>: View {
             .modifier(NudgeAccess(enabled: showSenders != nil && badges.nudges > 0, name: "Who nudged you", action: { showSenders?(.nudge) }))
             .modifier(NudgeAccess(enabled: showSenders != nil && badges.hearts > 0, name: "Who sent Congrats", action: { showSenders?(.congrats) }))
             .modifier(NudgeAccess(enabled: onAccount != nil, name: "Account", action: { onAccount?() }))
-            .animation(.spring(response: 0.32, dampingFraction: 0.78), value: selected)
     }
 }
 
@@ -1399,20 +1496,6 @@ private struct PlotPortrait: View {
             .clipShape(Circle())
             .overlay(Circle().stroke(color, lineWidth: borderWidth))
             .shadow(color: .black.opacity(0.55), radius: 2, y: 1)
-    }
-}
-
-/// Keep the dash separate from the portrait's hit area and popover anchor.
-private struct PortraitPlacement {
-    static let dashWidth: CGFloat = 12
-    static let span = dashWidth + 4
-    let center: CGFloat
-    let dashOffset: CGFloat
-
-    init(point: CGFloat, diameter: CGFloat, border: CGFloat, selected: Bool) {
-        let radius = (diameter + border) * (selected ? 0.75 : 0.5)
-        center = point + Self.span + radius
-        dashOffset = -radius - Self.span + Self.dashWidth / 2
     }
 }
 
@@ -1657,5 +1740,61 @@ final class ChartHapticPlayer {
             relativeTime: 0
         )
         return try CHHapticPattern(events: [event], parameters: [])
+    }
+}
+
+enum DayPlot {
+    // Use the future part of the day for portraits before reserving extra space.
+    static func padding(width: CGFloat, room: CGFloat, start: Date, end: Date, marker: Date) -> CGFloat {
+        let duration = end.timeIntervalSince(start)
+        guard duration > 0, width > room else { return 0 }
+        let elapsed = min(1, max(0, marker.timeIntervalSince(start) / duration))
+        guard elapsed > 0 else { return 0 }
+        return max(0, width - (width - room) / elapsed)
+    }
+
+    static func windowText(_ window: Range<Date>, end: Date) -> String {
+        func time(_ date: Date) -> String {
+            if date == end { return "midnight" }
+            if Calendar.current.component(.minute, from: date) == 0 {
+                let hour = date.formatted(.dateTime.hour())
+                if hour.contains(where: { $0.isLetter }) { return hour }
+            }
+            return date.formatted(date: .omitted, time: .shortened)
+        }
+        return "\(time(window.lowerBound))–\(time(window.upperBound))"
+    }
+
+    static func summary(_ kind: String, intervals: [Range<Date>], now: Date, end: Date) -> String {
+        let windows = intervals.map { window in
+            let range = windowText(window, end: end)
+            if window.contains(now) { return range + " (now)" }
+            return range
+        }
+        return kind + " " + windows.joined(separator: ", ")
+    }
+}
+
+// Give overlapping intervals separate rows and prioritize upcoming conditions.
+struct WeatherTagLayout {
+    let width: CGFloat
+    let height: CGFloat
+    private var occupied: [CGRect] = []
+
+    init(width: CGFloat, height: CGFloat) {
+        self.width = width
+        self.height = height
+    }
+
+    mutating func place(center: CGFloat, labelWidth: CGFloat) -> CGPoint? {
+        guard labelWidth <= width else { return nil }
+        let left = min(max(0, center - labelWidth / 2), width - labelWidth)
+        for row in 0..<min(7, max(1, Int(height / 52))) {
+            let rect = CGRect(x: left, y: 4 + CGFloat(row) * 23, width: labelWidth, height: 20)
+            guard rect.maxY <= height, !occupied.contains(where: { $0.intersects(rect.insetBy(dx: -2, dy: -1)) }) else { continue }
+            occupied.append(rect)
+            return CGPoint(x: rect.midX, y: rect.midY)
+        }
+        return nil
     }
 }

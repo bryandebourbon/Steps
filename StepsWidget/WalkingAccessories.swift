@@ -76,7 +76,7 @@ struct OverTenKWidget: Widget {
             WalkingAccessory(entry: entry, isStreak: false)
         }
         .configurationDisplayName("Days Over 10K")
-        .description("Total days above 10,000 steps since your Steps account began. The ring tracks today's steps toward 10,000.")
+        .description("Total days above 10,000 steps since your Steps account began. An exclamation mark appears until you exceed 10,000 steps today.")
         .supportedFamilies([.accessoryCircular, .accessoryRectangular, .accessoryInline])
     }
 }
@@ -87,7 +87,7 @@ struct WalkingStreakWidget: Widget {
             WalkingAccessory(entry: entry, isStreak: true)
         }
         .configurationDisplayName("Step Streak")
-        .description("Consecutive days above 10,000 steps. The ring tracks today's steps toward 10,000.")
+        .description("Consecutive days above 10,000 steps. An exclamation mark appears until you exceed 10,000 steps today.")
         .supportedFamilies([.accessoryCircular, .accessoryRectangular, .accessoryInline])
     }
 }
@@ -97,15 +97,26 @@ private struct WalkingAccessory: View {
     let entry: AccessoryEntry
     let isStreak: Bool
 
-    private var circularValue: String {
+    private func displayValue(grouped: Bool) -> String {
         guard let counts = entry.counts else { return "—" }
-        return (isStreak ? counts.streak : counts.days).formatted(.number.grouping(.never))
+        guard counts.qualified else { return "!" }
+        let count = isStreak ? counts.streak : counts.days
+        return grouped ? count.formatted() : count.formatted(.number.grouping(.never))
     }
 
-    private var value: String {
-        guard let counts = entry.counts else { return "—" }
-        return (isStreak ? counts.streak : counts.days).formatted()
+    private var inlineText: String {
+        guard let counts = entry.counts else { return "Open Steps" }
+        guard counts.qualified else { return "! \(title)" }
+        let value = displayValue(grouped: true)
+        return isStreak ? "\(value)-day streak" : "\(value) days over 10K"
     }
+
+    private var spokenText: String {
+        guard let counts = entry.counts else { return "\(title). Open Steps" }
+        guard counts.qualified else { return "\(title). Today’s target of 10,001 steps hasn’t been reached." }
+        return "\(title), \(displayValue(grouped: true)). Today counts."
+    }
+
     private var icon: String { isStreak ? "shoe.fill" : "medal.fill" }
     private var title: String { isStreak ? "Step streak" : "Days over 10K" }
     private var caption: String {
@@ -117,13 +128,13 @@ private struct WalkingAccessory: View {
         Group {
             switch family {
             case .accessoryInline:
-                Label(entry.counts == nil ? "Open Steps" : isStreak ? "\(value)-day streak" : "\(value) days over 10K", systemImage: icon)
+                Label(inlineText, systemImage: icon)
             case .accessoryRectangular:
                 HStack(spacing: 9) {
                     Image(systemName: icon).font(.title2.bold()).widgetAccentable()
                     VStack(alignment: .leading, spacing: 0) {
                         Text(title).font(.caption.bold())
-                        Text(value).font(.system(.title2, design: .rounded).bold()).monospacedDigit()
+                        Text(displayValue(grouped: true)).font(.system(.title2, design: .rounded).bold()).monospacedDigit()
                         Text(caption).font(.caption2).foregroundStyle(.secondary)
                     }
                 }
@@ -139,14 +150,14 @@ private struct WalkingAccessory: View {
                             .rotationEffect(.degrees(-90))
                             .widgetAccentable()
                     }
-                    CircularCount(value: circularValue, icon: icon,
+                    CircularCount(value: displayValue(grouped: false), icon: icon,
                                   checked: isStreak && entry.counts?.qualified == true,
                                   needsSetup: entry.counts == nil)
                 }
             }
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(title), \(value). \(caption)")
+        .accessibilityLabel(spokenText)
         .accessibilityValue(family == .accessoryCircular && entry.counts != nil
             ? "\(Int(entry.progress * 100))% of 10,000 steps" : "")
         .privacySensitive()
