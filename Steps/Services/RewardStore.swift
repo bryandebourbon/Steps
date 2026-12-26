@@ -248,6 +248,24 @@ final class RewardStore {
         persistLedger()
     }
 
+    @discardableResult
+    func recordWalkingBuddies(on date: Date, account: String) -> Bool {
+        guard account == FriendStore.shared.code, prepareAccount(), activeCode == account else { return false }
+        let day = WalkingLedger.index(date)
+        let today = WalkingLedger.index(Date())
+        guard let firstDay = ledger.firstDay, day >= firstDay, day <= today else { return false }
+        if totals.badgeDays[.walkingBuddies]?.contains(day) == true { return true }
+        let previous = ledger
+        ledger.unlock(.walkingBuddies, day: day, today: today)
+        let updated = ledger.totals(today: today)
+        guard persistLedger() else {
+            ledger = previous
+            return false
+        }
+        totals = updated
+        return true
+    }
+
     func select(_ item: WalkStyle) {
         if wallet.owned.contains(item) {
             if equipped.contains(item) { equipped.remove(item) } else { equipped.insert(item) }

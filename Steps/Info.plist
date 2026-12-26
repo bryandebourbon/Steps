@@ -10,13 +10,15 @@
 	<array>
 		<string>_steps-friends._tcp</string>
 		<string>_steps-friends._udp</string>
+		<string>_steps-buddy._tcp</string>
+		<string>_steps-buddy._udp</string>
 	</array>
 	<key>NSCameraUsageDescription</key>
 	<string>Steps uses the camera to scan a friend’s code.</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
-	<string>Steps uses your location to check rain, snow, and a good time to walk for the morning reminder.</string>
+	<string>Steps uses your location for walk weather and to record a Buddy Walk when you start one.</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Steps finds a nearby phone when you both have Friends open.</string>
+	<string>Steps uses the local network to add nearby friends and privately compare Buddy Walks.</string>
 	<key>NSNearbyInteractionUsageDescription</key>
 	<string>Steps uses proximity to add a friend when you hold your phones together.</string>
 	<key>BGTaskSchedulerPermittedIdentifiers</key>
@@ -26,6 +28,7 @@
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>fetch</string>
+		<string>location</string>
 		<string>remote-notification</string>
 	</array>
 	<key>UILaunchScreen</key>
