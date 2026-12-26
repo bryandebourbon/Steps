@@ -1601,7 +1601,8 @@ enum ChartHold {
     static let changed = Notification.Name("steps.chartHoldChanged")
 }
 
-private struct ScrubSurface: UIViewRepresentable {
+struct ScrubSurface: UIViewRepresentable {
+    var allowableMovement: CGFloat = 18
     var haptics: ChartHapticPlayer
     var onPress: (CGFloat) -> Void
     var onMove: (CGFloat) -> Bool
@@ -1621,7 +1622,7 @@ private struct ScrubSurface: UIViewRepresentable {
             action: #selector(Coordinator.handle(_:))
         )
         press.minimumPressDuration = 0.28
-        press.allowableMovement = 18
+        press.allowableMovement = allowableMovement
         press.cancelsTouchesInView = false
         press.delegate = context.coordinator
         let tap = UITapGestureRecognizer(

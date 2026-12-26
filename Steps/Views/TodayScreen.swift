@@ -9,6 +9,8 @@ struct TodayScreen: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showGroupSteps = true
+    @State private var rewardFrames: [RewardMetric: CGRect] = [:]
+    @State private var habitsCache = HabitsCache()
     @State private var selectedReward: RewardSelection?
     @State private var showFriends = false
     @AppStorage("steps.chart.showWeather") private var showWeather = true
@@ -159,7 +161,10 @@ struct TodayScreen: View {
         .accessibilityHidden(selectedReward != nil)
         .overlay {
             if let selectedReward {
-                RewardOverlay(selection: selectedReward, friends: friends) {
+                RewardOverlay(selection: selectedReward, friends: friends, habitsCache: habitsCache, onPage: { metric in
+                    guard let frame = rewardFrames[metric] else { return }
+                    self.selectedReward = RewardSelection(metric: metric, frame: frame)
+                }) {
                     self.selectedReward = nil
                 }
             }
@@ -179,6 +184,11 @@ struct TodayScreen: View {
             }
         }
         .coordinateSpace(name: "stepsScreen")
+        .onChange(of: account.userID ?? friends.code) { _, _ in habitsCache = HabitsCache() }
+        .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged)) { _ in
+            habitsCache = HabitsCache()
+        }
+        .onPreferenceChange(RewardFramesKey.self) { rewardFrames = $0 }
         .onPreferenceChange(CoinCardFrameKey.self) { coinCardFrame = $0 }
         .onPreferenceChange(YouPortraitFrameKey.self) { youPortraitFrame = $0 }
         .onPreferenceChange(StepCountFrameKey.self) { stepCountFrame = $0 }
@@ -267,6 +277,7 @@ struct TodayScreen: View {
         .onChange(of: scenePhase) { _, phase in
             switch phase {
             case .active:
+                if !Calendar.current.isDateInToday(habitsCache.day) { habitsCache = HabitsCache() }
                 reopenOnToday()
             case .background:
                 store.pauseStepUpdates()
@@ -486,6 +497,7 @@ struct TodayScreen: View {
             guard let steps, StepGoal.possible(steps) else { return }
             if !store.usingSample, let live = store.day, live.source != .sample {
                 RewardStore.shared.record([DaySteps(date: live.date, steps: steps)], goal: StepGoal.load())
+                habitsCache.update(date: live.date, steps: steps)
             }
             let today = Calendar.current.startOfDay(for: Date())
             if let index = week.firstIndex(where: { Calendar.current.isDate($0.date, inSameDayAs: today) }) {

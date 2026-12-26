@@ -6,8 +6,6 @@ import UIKit
 /// from the wide mouth. The stack is the reason to open the Coins card.
 struct CoinStackView: View {
     let balance: Int
-    var replayToken: Int = 0
-    var onReplay: () -> Void = {}
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var startedAt: Date?
@@ -36,11 +34,6 @@ struct CoinStackView: View {
                     if settled { finishPour() }
                 }
             }
-            .contentShape(Rectangle())
-            .onTapGesture {
-                replay()
-                onReplay()
-            }
             .accessibilityHidden(true)
         }
         .onAppear {
@@ -48,8 +41,6 @@ struct CoinStackView: View {
             beginPour()
         }
         .onDisappear { CoinHaptic.end() }
-        .onChange(of: replayToken) { _, _ in replay() }
-        .onChange(of: balance) { _, _ in replay() }
     }
 
     private func beginPour() {
@@ -57,14 +48,6 @@ struct CoinStackView: View {
         lastHapticCoin = -1
         startedAt = Date()
         if finished { return }
-    }
-
-    private func replay() {
-        guard !reduceMotion, balance > 0 else { return }
-        finished = false
-        lastHapticCoin = -1
-        startedAt = Date()
-        CoinHaptic.prepare()
     }
 
     private func playDropHaptics(landed: Int, total: Int) {

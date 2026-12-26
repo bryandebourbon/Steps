@@ -90,6 +90,13 @@ struct RewardBar {
     }
 }
 
+struct RewardFramesKey: PreferenceKey {
+    static let defaultValue: [RewardMetric: CGRect] = [:]
+    static func reduce(value: inout [RewardMetric: CGRect], nextValue: () -> [RewardMetric: CGRect]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, newest in newest })
+    }
+}
+
 struct RewardSelection {
     let metric: RewardMetric
     let frame: CGRect
@@ -118,6 +125,7 @@ struct RewardCards: View {
                 GeometryReader { proxy in
                     let frame = proxy.frame(in: .named("stepsScreen"))
                     card(metric, frame: frame)
+                        .preference(key: RewardFramesKey.self, value: [metric: frame])
                         .opacity(selection?.metric == metric ? 0 : 1)
                         .background {
                             if metric == .coins {
@@ -206,49 +214,124 @@ private struct HabitsDrawerHeightKey: PreferenceKey {
     }
 }
 
+struct DailyCardPlayback: Equatable {
+    let user: String
+    let card: String
+
+    private var key: String { "steps.cardPlayback.\(card).\(user)" }
+
+    func claim(at date: Date = Date(), defaults: UserDefaults = .standard) -> Bool {
+        if let last = defaults.object(forKey: key) as? Date,
+           Calendar.current.isDate(last, inSameDayAs: date) { return false }
+        defaults.set(date, forKey: key)
+        return true
+    }
+}
+
 struct RewardOverlay: View {
+    @Environment(AccountStore.self) private var account
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var playing: DailyCardPlayback?
+    @State private var flameTimer: Task<Void, Never>?
     let selection: RewardSelection
     let friends: FriendStore
+    let habitsCache: HabitsCache
+    let onPage: (RewardMetric) -> Void
     let dismiss: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var expanded = false
-    @State private var currentMetric: RewardMetric?
+    @GestureState(resetTransaction: Transaction(animation: .snappy(duration: 0.32))) private var slide: CGFloat = 0
+    @State private var departing: RewardMetric?
+    @State private var scrubGate = StatsScrubGate()
     @Environment(\.layoutDirection) private var layoutDirection
     @State private var showRewards = false
     @State private var badge: WalkingBadge?
     @State private var shownCoins = 0
-    @State private var coinReplay = 0
     @State private var coinPour: Task<Void, Never>?
+    @State private var keepHabits = false
     @State private var habitsDrawerHeight: CGFloat = 420
     @State private var streakPicked: Date?
 
-    private var metric: RewardMetric { currentMetric ?? selection.metric }
+    private var metric: RewardMetric { selection.metric }
     private var motion: Animation {
         reduceMotion ? .easeInOut(duration: 0.16) : .spring(duration: 0.42, bounce: 0.1)
     }
 
     var body: some View {
         GeometryReader { geo in
-            let source = selection.frame
-            let layout = RewardOverlayLayout(available: geo.size, metric: expanded ? metric : selection.metric, drawerHeight: habitsDrawerHeight)
-            let size = layout.cardSize
-            let large = expanded || reduceMotion
-            let bottomDrawer = metric == .days
+            let layout = RewardOverlayLayout(available: geo.size, metric: metric, drawerHeight: habitsDrawerHeight)
             Color.black.opacity(expanded ? 0.72 : 0)
                 .ignoresSafeArea()
                 .contentShape(Rectangle())
                 .onTapGesture { close() }
                 .accessibilityHidden(true)
-            RewardSurface(tint: (expanded ? metric : selection.metric).tint, radius: large ? 30 : 18)
-                .overlay {
-                    RewardCards.face(selection.metric)
-                        .frame(width: source.width, height: source.height)
-                        .opacity(expanded ? 0 : 1)
-                        .accessibilityHidden(true)
-                }
-                .overlay {
-                    detail
-                        .id(metric)
+            ForEach(RewardMetric.allCases, id: \.self) { page in
+                carouselCard(page, available: geo.size)
+            }
+
+            HStack(spacing: 22) {
+                pageArrow(-1)
+                bottomCloseButton
+                pageArrow(1)
+            }
+                .position(x: geo.size.width / 2, y: layout.closeCenterY)
+                .opacity(expanded ? 1 : 0)
+                .allowsHitTesting(expanded)
+                .accessibilityHidden(!expanded)
+        }
+        .coordinateSpace(name: "statsCarousel")
+        .onAppear {
+            withAnimation(motion) { expanded = true }
+        }
+        .task(id: metric) {
+            // Prepare the adjacent chart once, outside the opening/page animation.
+            guard !keepHabits, metric != .awards else { return }
+            if metric != .days {
+                do { try await Task.sleep(for: .milliseconds(480)) } catch { return }
+            }
+            keepHabits = true
+        }
+        .task(id: pendingPlayback) {
+            guard let candidate = pendingPlayback else { return }
+            do { try await Task.sleep(for: .seconds(3)) } catch { return }
+            guard !Task.isCancelled, candidate == pendingPlayback, candidate.claim() else { return }
+            play(candidate)
+        }
+        .onChange(of: visiblePlayback) { _, current in
+            if current != playing { stopPlayback() }
+        }
+        .accessibilityAction(.escape) {
+            if badge == nil { close() } else { selectBadge(nil) }
+        }
+        .sheet(isPresented: $showRewards) { RewardsView(friends: friends) }
+        .onDisappear { stopPlayback() }
+        .onPreferenceChange(HabitsDrawerHeightKey.self) { height in
+            guard height > 0 else { return }
+            habitsDrawerHeight = height
+        }
+    }
+
+    private func carouselCard(_ page: RewardMetric, available: CGSize) -> some View {
+        let cards = RewardMetric.allCases
+        let direction = layoutDirection == .leftToRight ? 1 : -1
+        let distance = ((cards.firstIndex(of: page) ?? 0) - (cards.firstIndex(of: metric) ?? 0)) * direction
+        let active = page == metric
+        let source = selection.frame
+        let layout = RewardOverlayLayout(available: available, metric: page, drawerHeight: habitsDrawerHeight)
+        let size = layout.cardSize
+        let pitch = available.width
+        let large = expanded || reduceMotion || !active
+        let bottomDrawer = page == .days
+        return RewardSurface(tint: page.tint, radius: large ? 30 : 18)
+            .overlay {
+                RewardCards.face(page)
+                    .frame(width: source.width, height: source.height)
+                    .opacity(expanded ? 0 : 1)
+                    .accessibilityHidden(true)
+            }
+            .overlay {
+                if (bottomDrawer && keepHabits) || active || departing == page || (abs(distance) == 1 && slide * CGFloat(distance) < 0) {
+                    detail(for: page)
                         .frame(width: size.width, alignment: .top)
                         .fixedSize(horizontal: false, vertical: bottomDrawer)
                         .background {
@@ -259,49 +342,64 @@ struct RewardOverlay: View {
                             }
                         }
                         .frame(width: size.width, height: large ? size.height : source.height, alignment: .top)
-                        .transition(.opacity)
                         .opacity(expanded ? 1 : 0)
                         .accessibilityHidden(!expanded)
+                        .transition(.asymmetric(insertion: .identity, removal: .opacity))
                 }
-                .clipShape(RoundedRectangle(cornerRadius: large ? 30 : 18, style: .continuous))
-                .frame(width: large ? size.width : source.width, height: large ? size.height : source.height)
-                .contentShape(RoundedRectangle(cornerRadius: large ? 30 : 18, style: .continuous))
-                .simultaneousGesture(DragGesture(minimumDistance: 16).onEnded { drag in
-                    handleDrag(drag)
-                })
-                .accessibilityElement(children: .contain)
-                .accessibilityActions {
-                    if badge == nil, let previous = RewardCardNavigation.neighbor(of: metric, offset: -1) {
-                        Button("Previous stats card") { showCard(previous) }
-                    }
-                    if badge == nil, let next = RewardCardNavigation.neighbor(of: metric, offset: 1) {
-                        Button("Next stats card") { showCard(next) }
-                    }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: large ? 30 : 18, style: .continuous))
+            .frame(width: large ? size.width : source.width, height: large ? size.height : source.height)
+            .contentShape(RoundedRectangle(cornerRadius: large ? 30 : 18, style: .continuous))
+            .simultaneousGesture(pageGesture(width: pitch, top: layout.cardCenterY - size.height / 2))
+            .accessibilityElement(children: .contain)
+            .accessibilityActions {
+                if badge == nil, let previous = RewardCardNavigation.neighbor(of: metric, offset: -1) {
+                    Button("Previous stats card") { showCard(previous) }
                 }
-                .position(x: large ? geo.size.width / 2 : source.midX,
-                          y: large ? layout.cardCenterY : source.midY)
-                .animation(motion, value: size.height)
-                .opacity(reduceMotion && !expanded ? 0 : 1)
+                if badge == nil, let next = RewardCardNavigation.neighbor(of: metric, offset: 1) {
+                    Button("Next stats card") { showCard(next) }
+                }
+            }
+            .position(x: large ? available.width / 2 : source.midX,
+                      y: large ? layout.cardCenterY : source.midY)
+            .animation(motion, value: size.height)
+            .offset(x: reduceMotion ? 0 : CGFloat(distance) * pitch + slide)
+            .opacity(reduceMotion ? (active && expanded ? 1 : 0) : 1)
+            .allowsHitTesting(active && expanded)
+            .accessibilityHidden(!active || !expanded)
+    }
 
-            bottomCloseButton
-                .position(x: geo.size.width / 2, y: layout.closeCenterY)
-                .opacity(expanded ? 1 : 0)
-                .allowsHitTesting(expanded)
-                .accessibilityHidden(!expanded)
+    private func pageGesture(width: CGFloat, top: CGFloat) -> some Gesture {
+        DragGesture(minimumDistance: 12, coordinateSpace: .named("statsCarousel"))
+            .updating($slide) { drag, offset, transaction in
+                guard expanded, badge == nil, !reduceMotion, !scrubGate.blocks(drag.time) else { return }
+                let dx = drag.translation.width
+                guard abs(dx) > abs(drag.translation.height) * 1.25 else { return }
+                let step = (dx < 0 ? 1 : -1) * (layoutDirection == .leftToRight ? 1 : -1)
+                let atEdge = RewardCardNavigation.neighbor(of: metric, offset: step) == nil
+                transaction.animation = nil
+                offset = atEdge ? dx * 0.15 : min(width, max(-width, dx))
+            }
+            .onEnded { handleDrag($0, top: top) }
+    }
+
+    private func pageArrow(_ offset: Int) -> some View {
+        let destination = RewardCardNavigation.neighbor(of: metric, offset: offset)
+        let enabled = destination != nil && badge == nil
+        return Button {
+            if let destination { showCard(destination) }
+        } label: {
+            Image(systemName: offset < 0 ? "chevron.backward" : "chevron.forward")
+                .font(.system(size: 18, weight: .bold))
+                .frame(width: 48, height: 48)
+                .background(.white.opacity(0.12), in: Circle())
+                .contentShape(Circle())
         }
-        .onAppear {
-            withAnimation(motion) { expanded = true }
-            if metric == .coins { pourCoins() }
-        }
-        .accessibilityAction(.escape) {
-            if badge == nil { close() } else { selectBadge(nil) }
-        }
-        .sheet(isPresented: $showRewards) { RewardsView(friends: friends) }
-        .onDisappear { coinPour?.cancel() }
-        .onPreferenceChange(HabitsDrawerHeightKey.self) { height in
-            guard metric == .days, height > 0 else { return }
-            habitsDrawerHeight = height
-        }
+        .buttonStyle(.plain)
+        .foregroundStyle(.white)
+        .opacity(enabled ? 1 : 0.3)
+        .disabled(!enabled)
+        .accessibilityLabel(offset < 0 ? "Previous stats card" : "Next stats card")
     }
 
     private var bottomCloseButton: some View {
@@ -317,8 +415,8 @@ struct RewardOverlay: View {
         .accessibilityLabel("Close stats")
     }
 
-    private func handleDrag(_ drag: DragGesture.Value) {
-        guard expanded, badge == nil else { return }
+    private func handleDrag(_ drag: DragGesture.Value, top: CGFloat) {
+        guard expanded, badge == nil, !scrubGate.blocks(drag.time) else { return }
         switch RewardCardNavigation.intent(for: drag.translation) {
         case .page(let offset):
             let step = layoutDirection == .leftToRight ? offset : -offset
@@ -326,7 +424,7 @@ struct RewardOverlay: View {
             showCard(next)
         case .close:
             // Leave vertical drags inside the badge grid for scrolling.
-            if (metric != .awards && metric != .days && metric != .streak) || drag.startLocation.y < 104 { close() }
+            if (metric != .awards && metric != .days && metric != .streak) || drag.startLocation.y - top < 104 { close() }
         case nil:
             break
         }
@@ -334,11 +432,14 @@ struct RewardOverlay: View {
 
     private func showCard(_ next: RewardMetric) {
         guard expanded, badge == nil, next != metric else { return }
-        withAnimation(.easeInOut(duration: reduceMotion ? 0.16 : 0.24)) {
-            currentMetric = next
+        let previous = metric
+        departing = previous
+        withAnimation(reduceMotion ? .easeInOut(duration: 0.16) : .snappy(duration: 0.32), completionCriteria: .removed) {
+            onPage(next)
+        } completion: {
+            if departing == previous { departing = nil }
         }
-        coinPour?.cancel()
-        if next == .coins { pourCoins() }
+
     }
 
     private func selectBadge(_ value: WalkingBadge?) {
@@ -354,7 +455,7 @@ struct RewardOverlay: View {
         }
     }
 
-    private var detail: some View {
+    private func detail(for metric: RewardMetric) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 if badge != nil {
@@ -398,7 +499,9 @@ struct RewardOverlay: View {
             } else if metric == .streak {
                 streakDetail
             } else if metric == .days {
-                HabitsChart()
+                HabitsChart(cache: habitsCache, settled: self.metric == .days && departing == nil && expanded, scrubGate: scrubGate)
+                    .equatable()
+                    .id(ObjectIdentifier(habitsCache))
             } else {
                 HStack(spacing: 12) {
                     Text(metric.value.formatted())
@@ -410,7 +513,7 @@ struct RewardOverlay: View {
                 Text(metric.caption)
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(.secondary)
-                chart
+                chart(for: metric)
             }
         }
         .padding(20)
@@ -418,7 +521,7 @@ struct RewardOverlay: View {
     }
 
     private var streakDetail: some View {
-        let streak = metric.value
+        let streak = RewardMetric.streak.value
         let totals = RewardStore.shared.totals
         let history = RewardStore.shared.streakHistory()
         let status = streak == 0
@@ -436,7 +539,9 @@ struct RewardOverlay: View {
                 .font(.subheadline.weight(.medium))
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity)
-            StreakFlame(playing: expanded && streak > 0, streak: streak)
+            StreakFlame(user: account.userID ?? friends.code,
+                        playing: metric == .streak && playing != nil && playing == visiblePlayback, streak: streak)
+                .id(account.userID ?? friends.code)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .saturation(streak > 0 ? 1 : 0)
                 .opacity(streak > 0 ? 1 : 0.42)
@@ -445,7 +550,7 @@ struct RewardOverlay: View {
                 .font(.subheadline.weight(.semibold))
                 .monospacedDigit()
                 .frame(maxWidth: .infinity)
-            StreakHistoryChart(days: history, selected: $streakPicked)
+            StreakHistoryChart(days: history, selected: $streakPicked, scrubGate: scrubGate)
                 .frame(height: 118)
             if totals.longest > 0 {
                 Text("Best \(totals.longest.formatted())")
@@ -459,7 +564,7 @@ struct RewardOverlay: View {
 
     private var coinsDetail: some View {
         VStack(spacing: 8) {
-            Text(shownCoins.formatted())
+            Text((isPouring ? shownCoins : RewardMetric.coins.value).formatted())
                 .font(.system(size: 48, weight: .bold, design: .rounded))
                 .monospacedDigit()
                 .contentTransition(.numericText())
@@ -468,19 +573,24 @@ struct RewardOverlay: View {
                 .font(.subheadline.weight(.medium))
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity)
-            CoinStackView(balance: metric.value, replayToken: coinReplay) {
-                pourCoins()
+            Group {
+                if isPouring {
+                    CoinStackView(balance: RewardMetric.coins.value)
+                } else {
+                    // Preview the pile without triggering the pour or haptics during a drag.
+                    Canvas { context, size in
+                        let layout = FunnelPile.layout(balance: RewardMetric.coins.value, in: size)
+                        FunnelPile.draw(layout: layout, in: &context, size: size, time: 0, reduceMotion: true)
+                    }
+                }
             }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .contentShape(Rectangle())
                 .accessibilityElement(children: .ignore)
-                .accessibilityLabel("\(metric.value.formatted()) coins")
-                .accessibilityHint("Plays the coin pour again")
-                .accessibilityAddTraits(.isButton)
-                .accessibilityAction {
-                    coinReplay += 1
-                    pourCoins()
-                }
-            Button { showRewards = true } label: {
+                .accessibilityLabel("\(RewardMetric.coins.value.formatted()) coins")
+            Button {
+                showRewards = true
+            } label: {
                 Label("Spend coins", systemImage: "bag.fill")
                     .font(.headline)
                     .frame(maxWidth: .infinity, minHeight: 48)
@@ -491,9 +601,42 @@ struct RewardOverlay: View {
         }
     }
 
+    private var visiblePlayback: DailyCardPlayback? {
+        guard expanded, scenePhase == .active, !reduceMotion, !showRewards,
+              metric == .coins || metric == .streak, metric.value > 0 else { return nil }
+        let user = account.userID ?? (friends.code.isEmpty ? "guest" : friends.code)
+        return DailyCardPlayback(user: user, card: metric.rawValue)
+    }
+
+    private var pendingPlayback: DailyCardPlayback? {
+        slide == 0 && departing == nil && playing == nil ? visiblePlayback : nil
+    }
+
+    private var isPouring: Bool {
+        metric == .coins && playing != nil && playing == visiblePlayback
+    }
+
+    private func stopPlayback() {
+        coinPour?.cancel()
+        flameTimer?.cancel()
+        playing = nil
+    }
+
+    private func play(_ candidate: DailyCardPlayback) {
+        playing = candidate
+        if metric == .coins {
+            pourCoins()
+        } else {
+            flameTimer = Task { @MainActor in
+                do { try await Task.sleep(for: .seconds(5)) } catch { return }
+                playing = nil
+            }
+        }
+    }
+
     private func pourCoins() {
         coinPour?.cancel()
-        let target = metric.value
+        let target = RewardMetric.coins.value
         if reduceMotion || target <= 0 {
             shownCoins = target
             return
@@ -510,11 +653,14 @@ struct RewardOverlay: View {
                 }
                 try? await Task.sleep(nanoseconds: UInt64(slice * 1_000_000_000))
             }
+            guard !Task.isCancelled else { return }
             shownCoins = target
+            do { try await Task.sleep(for: .milliseconds(450)) } catch { return }
+            playing = nil
         }
     }
 
-    private var chart: some View {
+    private func chart(for metric: RewardMetric) -> some View {
         let bars = metric.bars
         let peak = max(1, bars.map(\.value).max() ?? 0)
         return GeometryReader { geo in
@@ -559,7 +705,6 @@ private final class RewardOverlayLayout {
         case .coins: 640
         case .days: max(280, drawerHeight)
         case .streak: 700
-        default: 380
         }
         let height = max(0, min(cardBottom - 12, cap))
         cardSize = CGSize(width: max(0, min(available.width - 32, 460)), height: height)
@@ -946,9 +1091,63 @@ private struct RewardsView: View {
     }
 }
 
+// Both gesture recognizers can finish on the same touch-up. Keep that final
+// drag sample from turning a completed scrub into a carousel swipe.
+final class StatsScrubGate {
+    private var active = false
+    private var released = Date.distantPast
+
+    func begin() { active = true }
+
+    func end() {
+        guard active else { return }
+        active = false
+        released = Date()
+    }
+
+    func blocks(_ time: Date) -> Bool {
+        active || time <= released.addingTimeInterval(0.04)
+    }
+}
+
+struct StatsGraphScrubber: View {
+    let gate: StatsScrubGate
+    let count: Int
+    let width: CGFloat
+    let select: (Int) -> Void
+    @State private var haptics = ChartHapticPlayer()
+    @State private var previous: Int?
+
+    var body: some View {
+        if count > 0 && width > 0 {
+            // Fail the hold before the carousel reaches its 12-point drag threshold.
+            ScrubSurface(allowableMovement: 9, haptics: haptics, onPress: { x in
+                gate.begin()
+                _ = pick(x)
+            }, onMove: pick, onEnd: finish, onTap: {})
+            .onDisappear(perform: finish)
+        }
+    }
+
+    private func pick(_ x: CGFloat) -> Bool {
+        let index = min(max(Int(x / width * CGFloat(count)), 0), count - 1)
+        guard index != previous else { return false }
+        previous = index
+        select(index)
+        return true
+    }
+
+    private func finish() {
+        guard previous != nil else { return }
+        previous = nil
+        gate.end()
+    }
+}
+
 private struct StreakHistoryChart: View {
     let days: [WalkingLedger.Progress]
     @Binding var selected: Date?
+    let scrubGate: StatsScrubGate
 
     var body: some View {
         let peak = days.map(\.streak).max() ?? 0
@@ -993,11 +1192,11 @@ private struct StreakHistoryChart: View {
                     }
                     .frame(width: plotWidth, height: plot)
                     .contentShape(Rectangle())
-                    .gesture(
-                        DragGesture(minimumDistance: 0)
-                            .onChanged { value in pick(at: value.location.x, width: plotWidth) }
-                            .onEnded { value in pick(at: value.location.x, width: plotWidth) }
-                    )
+                    .overlay {
+                        StatsGraphScrubber(gate: scrubGate, count: days.count, width: plotWidth) { index in
+                            selected = days[index].date
+                        }
+                    }
                     yAxis(marks: marks, top: top, height: plot)
                         .frame(width: yWidth - 4, height: plot)
                 }
@@ -1009,11 +1208,6 @@ private struct StreakHistoryChart: View {
         .accessibilityLabel("Streak count for each day over the last 3 months")
     }
 
-    private func pick(at x: CGFloat, width: CGFloat) {
-        guard !days.isEmpty, width > 0 else { return }
-        let index = min(max(Int((x / width) * CGFloat(days.count)), 0), days.count - 1)
-        selected = days[index].date
-    }
 
     private func yMarks(top: Int) -> [Int] {
         if top <= 4 { return Array(1...top) }
@@ -1080,7 +1274,19 @@ private struct StreakHistoryChart: View {
     }
 }
 
+// Capture the last displayed tick without publishing 30 state changes per second.
+private final class FlameFrame {
+    var time: TimeInterval?
+    func save(for user: String) {
+        guard let time else { return }
+        UserDefaults.standard.set(time, forKey: "steps.flameFrame." + user)
+        self.time = nil
+    }
+}
+
 private struct StreakFlame: View {
+    let user: String
+    @State private var frame = FlameFrame()
     let playing: Bool
     var streak: Int = 1
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -1090,7 +1296,7 @@ private struct StreakFlame: View {
         let animate = playing && !reduceMotion && phase == .active
         let heat = streak <= 0 ? 0.55 : min(1.18, 0.62 + 0.11 * log2(Double(max(streak, 1))))
         TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !animate)) { tick in
-            let t = animate ? tick.date.timeIntervalSinceReferenceDate : 0
+            let t = animate ? tick.date.timeIntervalSinceReferenceDate : (frame.time ?? UserDefaults.standard.double(forKey: "steps.flameFrame." + user))
             Canvas { context, size in
                 let scale = min(size.width, size.height) / 100 * heat
                 context.translateBy(x: size.width / 2, y: size.height / 2 + 8)
@@ -1131,7 +1337,14 @@ private struct StreakFlame: View {
                                                           startPoint: CGPoint(x: 0, y: -75), endPoint: .zero))
                 }
             }
+            .onChange(of: tick.date, initial: true) { _, date in
+                if animate { frame.time = date.timeIntervalSinceReferenceDate }
+            }
         }
+        .onChange(of: animate) { _, running in
+            if !running { frame.save(for: user) }
+        }
+        .onDisappear { frame.save(for: user) }
         .allowsHitTesting(false)
         .accessibilityHidden(true)
     }
