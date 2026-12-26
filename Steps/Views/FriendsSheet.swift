@@ -50,6 +50,7 @@ struct FriendsSheet: View {
                     diagnosticsRow
                     showCodeButton
                     addButtons
+                    BuddyWalkButton()
                     if entering {
                         enterRow
                     }
@@ -665,8 +666,18 @@ struct FriendsSheet: View {
     }
 }
 
-private struct FriendScanner: View {
+struct FriendScanner: View {
     var onCode: (String?) -> Void
+    var validateCode: (String) -> String? = FriendCode.normalize
+
+    init(onCode: @escaping (String?) -> Void) {
+        self.onCode = onCode
+    }
+
+    init(onCode: @escaping (String?) -> Void, validateCode: @escaping (String) -> String?) {
+        self.onCode = onCode
+        self.validateCode = validateCode
+    }
     @State private var denied = false
     @State private var allowed = false
 
@@ -684,7 +695,7 @@ private struct FriendScanner: View {
                 }
                 .padding(24)
             } else if allowed {
-                ScannerPreview { onCode($0) }
+                ScannerPreview(onCode: { onCode($0) }, validateCode: validateCode)
                     .ignoresSafeArea()
                 RoundedRectangle(cornerRadius: 18, style: .continuous)
                     .stroke(Color.white.opacity(0.85), lineWidth: 2)
@@ -724,9 +735,10 @@ private struct FriendScanner: View {
 
 private struct ScannerPreview: UIViewControllerRepresentable {
     var onCode: (String) -> Void
+    var validateCode: (String) -> String?
 
     func makeUIViewController(context: Context) -> ScannerController {
-        let controller = ScannerController()
+        let controller = ScannerController(validateCode: validateCode)
         controller.onCode = onCode
         return controller
     }
@@ -742,6 +754,17 @@ final class ScannerController: UIViewController, AVCaptureMetadataOutputObjectsD
     private let sessionQueue = DispatchQueue(label: "steps.scanner")
     private var preview: AVCaptureVideoPreviewLayer?
     private var found = false
+    private let validateCode: (String) -> String?
+
+    init(validateCode: @escaping (String) -> String?) {
+        self.validateCode = validateCode
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    required init?(coder: NSCoder) {
+        validateCode = FriendCode.normalize
+        super.init(coder: coder)
+    }
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -802,7 +825,7 @@ final class ScannerController: UIViewController, AVCaptureMetadataOutputObjectsD
         guard !found,
               let object = metadataObjects.first as? AVMetadataMachineReadableCodeObject,
               let value = object.stringValue,
-              let code = FriendCode.normalize(value) else { return }
+              let code = validateCode(value) else { return }
         found = true
         onCode?(code)
         sessionQueue.async { [session] in

@@ -212,6 +212,8 @@ struct RewardOverlay: View {
     let dismiss: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var expanded = false
+    @State private var currentMetric: RewardMetric?
+    @Environment(\.layoutDirection) private var layoutDirection
     @State private var showRewards = false
     @State private var badge: WalkingBadge?
     @State private var shownCoins = 0
@@ -220,7 +222,7 @@ struct RewardOverlay: View {
     @State private var habitsDrawerHeight: CGFloat = 420
     @State private var streakPicked: Date?
 
-    private var metric: RewardMetric { selection.metric }
+    private var metric: RewardMetric { currentMetric ?? selection.metric }
     private var motion: Animation {
         reduceMotion ? .easeInOut(duration: 0.16) : .spring(duration: 0.42, bounce: 0.1)
     }
@@ -228,12 +230,8 @@ struct RewardOverlay: View {
     var body: some View {
         GeometryReader { geo in
             let source = selection.frame
-            let overlayCap: CGFloat = metric == .awards ? 650 : metric == .coins ? 640 : metric == .days ? 720 : metric == .streak ? 700 : 380
-            let drawerHeight = min(geo.size.height - 28, max(habitsDrawerHeight, 280))
-            let size = CGSize(
-                width: min(geo.size.width - 32, 460),
-                height: metric == .days ? drawerHeight : min(geo.size.height - 24, overlayCap)
-            )
+            let layout = RewardOverlayLayout(available: geo.size, metric: expanded ? metric : selection.metric, drawerHeight: habitsDrawerHeight)
+            let size = layout.cardSize
             let large = expanded || reduceMotion
             let bottomDrawer = metric == .days
             Color.black.opacity(expanded ? 0.72 : 0)
@@ -241,15 +239,16 @@ struct RewardOverlay: View {
                 .contentShape(Rectangle())
                 .onTapGesture { close() }
                 .accessibilityHidden(true)
-            RewardSurface(tint: metric.tint, radius: large ? 30 : 18)
+            RewardSurface(tint: (expanded ? metric : selection.metric).tint, radius: large ? 30 : 18)
                 .overlay {
-                    RewardCards.face(metric)
+                    RewardCards.face(selection.metric)
                         .frame(width: source.width, height: source.height)
                         .opacity(expanded ? 0 : 1)
                         .accessibilityHidden(true)
                 }
                 .overlay {
                     detail
+                        .id(metric)
                         .frame(width: size.width, alignment: .top)
                         .fixedSize(horizontal: false, vertical: bottomDrawer)
                         .background {
@@ -260,18 +259,35 @@ struct RewardOverlay: View {
                             }
                         }
                         .frame(width: size.width, height: large ? size.height : source.height, alignment: .top)
+                        .transition(.opacity)
                         .opacity(expanded ? 1 : 0)
+                        .accessibilityHidden(!expanded)
                 }
                 .clipShape(RoundedRectangle(cornerRadius: large ? 30 : 18, style: .continuous))
                 .frame(width: large ? size.width : source.width, height: large ? size.height : source.height)
+                .contentShape(RoundedRectangle(cornerRadius: large ? 30 : 18, style: .continuous))
+                .simultaneousGesture(DragGesture(minimumDistance: 16).onEnded { drag in
+                    handleDrag(drag)
+                })
+                .accessibilityElement(children: .contain)
+                .accessibilityActions {
+                    if badge == nil, let previous = RewardCardNavigation.neighbor(of: metric, offset: -1) {
+                        Button("Previous stats card") { showCard(previous) }
+                    }
+                    if badge == nil, let next = RewardCardNavigation.neighbor(of: metric, offset: 1) {
+                        Button("Next stats card") { showCard(next) }
+                    }
+                }
                 .position(x: large ? geo.size.width / 2 : source.midX,
-                          y: large ? (bottomDrawer ? geo.size.height - size.height / 2 - 12 : geo.size.height / 2) : source.midY)
+                          y: large ? layout.cardCenterY : source.midY)
                 .animation(motion, value: size.height)
                 .opacity(reduceMotion && !expanded ? 0 : 1)
-                .simultaneousGesture(DragGesture(minimumDistance: 16).onEnded {
-                    // Leave vertical drags inside the badge grid for scrolling.
-                    if badge == nil && $0.translation.height > 55 && ((metric != .awards && metric != .days && metric != .streak) || $0.startLocation.y < 104) { close() }
-                })
+
+            bottomCloseButton
+                .position(x: geo.size.width / 2, y: layout.closeCenterY)
+                .opacity(expanded ? 1 : 0)
+                .allowsHitTesting(expanded)
+                .accessibilityHidden(!expanded)
         }
         .onAppear {
             withAnimation(motion) { expanded = true }
@@ -286,6 +302,43 @@ struct RewardOverlay: View {
             guard metric == .days, height > 0 else { return }
             habitsDrawerHeight = height
         }
+    }
+
+    private var bottomCloseButton: some View {
+        Button(action: close) {
+            Image(systemName: "xmark")
+                .font(.system(size: 18, weight: .bold))
+                .frame(width: 52, height: 52)
+                .background(.white.opacity(0.16), in: Circle())
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(.white)
+        .accessibilityLabel("Close stats")
+    }
+
+    private func handleDrag(_ drag: DragGesture.Value) {
+        guard expanded, badge == nil else { return }
+        switch RewardCardNavigation.intent(for: drag.translation) {
+        case .page(let offset):
+            let step = layoutDirection == .leftToRight ? offset : -offset
+            guard let next = RewardCardNavigation.neighbor(of: metric, offset: step) else { return }
+            showCard(next)
+        case .close:
+            // Leave vertical drags inside the badge grid for scrolling.
+            if (metric != .awards && metric != .days && metric != .streak) || drag.startLocation.y < 104 { close() }
+        case nil:
+            break
+        }
+    }
+
+    private func showCard(_ next: RewardMetric) {
+        guard expanded, badge == nil, next != metric else { return }
+        withAnimation(.easeInOut(duration: reduceMotion ? 0.16 : 0.24)) {
+            currentMetric = next
+        }
+        coinPour?.cancel()
+        if next == .coins { pourCoins() }
     }
 
     private func selectBadge(_ value: WalkingBadge?) {
@@ -494,6 +547,52 @@ struct RewardOverlay: View {
     }
 }
 
+private final class RewardOverlayLayout {
+    let cardSize: CGSize
+    let cardCenterY: CGFloat
+    let closeCenterY: CGFloat
+
+    init(available: CGSize, metric: RewardMetric, drawerHeight: CGFloat) {
+        let cardBottom = max(0, available.height - 76)
+        let cap: CGFloat = switch metric {
+        case .awards: 650
+        case .coins: 640
+        case .days: max(280, drawerHeight)
+        case .streak: 700
+        default: 380
+        }
+        let height = max(0, min(cardBottom - 12, cap))
+        cardSize = CGSize(width: max(0, min(available.width - 32, 460)), height: height)
+        cardCenterY = cardBottom - height / 2
+        closeCenterY = available.height - 38
+    }
+}
+
+private final class RewardCardNavigation {
+    enum Intent {
+        case page(Int)
+        case close
+    }
+
+    static func intent(for translation: CGSize) -> Intent? {
+        let horizontal = abs(translation.width)
+        let vertical = abs(translation.height)
+        if horizontal >= 48 && horizontal > vertical * 1.25 {
+            return .page(translation.width < 0 ? 1 : -1)
+        }
+        if translation.height > 55 && vertical > horizontal * 1.25 {
+            return .close
+        }
+        return nil
+    }
+
+    static func neighbor(of metric: RewardMetric, offset: Int) -> RewardMetric? {
+        let cards = RewardMetric.allCases
+        guard let index = cards.firstIndex(of: metric), cards.indices.contains(index + offset) else { return nil }
+        return cards[index + offset]
+    }
+}
+
 typealias WalkingBadge = WalkingLedger.Event
 
 struct BadgeHistory: Hashable {
@@ -535,6 +634,7 @@ extension WalkingBadge {
         case .night: "Night Owl"
         case .photoFinish: "Photo Finish"
         case .together: "Better Together"
+        case .walkingBuddies: "Walking Buddies"
         case .response: "Perfect Response"
         case .personalBest: "Personal Best"
         case .comebackKid: "The Comeback Kid"
@@ -559,6 +659,7 @@ extension WalkingBadge {
         case .night: ("moon.stars.fill", .indigo, .purple, .yellow, 12)
         case .photoFinish: ("flag.checkered", .orange, .pink, .white, 6)
         case .together: ("person.3.fill", .teal, .blue, .white, 10)
+        case .walkingBuddies: ("person.2.fill", .mint, .green, .black, 12)
         case .response: ("bolt.fill", .purple, .pink, .yellow, 14)
         case .personalBest: ("medal.fill", .yellow, .orange, .indigo, 16)
         case .comebackKid: ("arrow.up.forward", .cyan, .green, .indigo, 7)
@@ -583,6 +684,7 @@ extension WalkingBadge {
         case .night: "Walk 2,000 steps between 9 PM and midnight."
         case .photoFinish: "Reach 10,000 steps in the last 15 minutes of the day."
         case .together: "Reach 10,000 steps on the same day as every friend in one of your groups."
+        case .walkingBuddies: "In Friends, record a Buddy Walk on both iPhones. Compare at the end to earn a medal when most of both walks line up."
         case .response: "Receive a nudge, then reach 10,000 steps later that day."
         case .personalBest: "Beat your highest daily step count since joining Steps."
         case .comebackKid: "Have fewer than 2,000 steps at 5 PM and finish the day above 10,000."

@@ -39,7 +39,7 @@ struct WalkingLedger: Codable {
     enum Event: String, Codable, Hashable, CaseIterable {
         case early, weekend, storm, cheer, back, double
         case lunch, night, photoFinish, together, response, personalBest
-        case comebackKid, week, month, century, firstCoin, nestEgg, spender
+        case comebackKid, week, month, century, firstCoin, nestEgg, spender, walkingBuddies
     }
 
     // Build 62 saved just the most recent date for each timed or social award.
