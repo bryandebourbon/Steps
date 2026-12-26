@@ -28,6 +28,7 @@ struct ProgressChartView: View {
     var availableReaction: (String) -> FriendReaction? = { _ in nil }
     var onReaction: (String, FriendReaction) async -> Bool = { _, _ in false }
     var onHoldYou: () -> Void = {}
+    @State private var weatherReplay = 0
 
     @State private var lastTickIndex: Int?
     @State private var haptics = ChartHapticPlayer()
@@ -47,6 +48,8 @@ struct ProgressChartView: View {
     @AppStorage("steps.chart.lineWidth") private var lineWidth = 5.0
     @AppStorage("steps.chart.dashThickness") private var dashThickness = 2.0
     @AppStorage("steps.chart.photoBorder") private var photoBorder = 2.0
+    @AppStorage(WeatherSpeed.snowKey) private var snowSpeed = WeatherSpeed.stored(WeatherSpeed.snowKey)
+    @AppStorage(WeatherSpeed.windLoopKey) private var windLoops = WeatherSpeed.storedLoops()
 
     private let youID = "you"
     private static let minPortrait = 24
@@ -495,8 +498,18 @@ struct ProgressChartView: View {
                 onTap: clearSelection
                     )
                     if let plotAnchor = proxy.plotFrame {
-                        weatherTimes(proxy: proxy, plot: geo[plotAnchor])
-                        personMarks(proxy: proxy, plot: geo[plotAnchor], canvas: geo.size)
+                        let plot = geo[plotAnchor]
+                        WeatherBandAnimation(bands: weatherBands, proxy: proxy, snowSpeed: snowSpeed, windSpeed: WeatherSpeed.windDefault, windFrequency: WeatherSpeed.windFrequencyDefault, windStreams: WeatherSpeed.windStreamDefault, windLoops: windLoops, loopSpeed: WeatherSpeed.loopSpeedDefault, waveCount: WeatherSpeed.waveCountDefault, waveHeight: WeatherSpeed.waveHeightDefault, waveLength: WeatherSpeed.waveLengthDefault, waveGap: WeatherSpeed.waveGapDefault, replayToken: weatherReplay)
+                            .frame(width: plot.width, height: plot.height)
+                            .offset(x: plot.minX, y: plot.minY)
+                        weatherTimes(proxy: proxy, plot: plot)
+                        personMarks(proxy: proxy, plot: plot, canvas: geo.size)
+                        if weather != nil || weatherDays != nil {
+                            replayButton
+                                .padding(8)
+                                .frame(width: plot.width, height: plot.height, alignment: .bottomLeading)
+                                .offset(x: plot.minX, y: plot.minY)
+                        }
                     }
                 }
                 .preference(key: TenKOriginKey.self, value: tenKOrigin(proxy: proxy, geo: geo))
@@ -512,6 +525,22 @@ struct ProgressChartView: View {
         }
     }
 
+
+    private var replayButton: some View {
+        Button {
+            weatherReplay += 1
+        } label: {
+            Label("Replay", systemImage: "arrow.clockwise")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(Color.white.opacity(0.9))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(Color.black.opacity(0.82), in: Capsule())
+                .overlay(Capsule().stroke(Color.white.opacity(0.35), lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Replay weather animation")
+    }
 
     private func personMarks(proxy: ChartProxy, plot: CGRect, canvas: CGSize) -> some View {
         ZStack(alignment: .topLeading) {
@@ -767,8 +796,8 @@ struct ProgressChartView: View {
                         path.addLine(to: CGPoint(x: edge - PortraitLayout.span + 6, y: start.y))
                         path.addLine(to: CGPoint(x: edge - 4, y: mid.y))
                     }
-                    .stroke(color, style: StrokeStyle(lineWidth: dashThickness, lineCap: .round, lineJoin: .round))
-                    Circle().fill(color).frame(width: 6, height: 6).position(start)
+                    .stroke(color.opacity(0.5), style: StrokeStyle(lineWidth: max(0.75, dashThickness * 0.5), lineCap: .round, lineJoin: .round))
+                    Circle().fill(color.opacity(0.5)).frame(width: 4, height: 4).position(start)
                 }
                 .allowsHitTesting(false)
             }
@@ -787,6 +816,13 @@ struct ProgressChartView: View {
         .padding(selected && isAvatar && canNudge
                  ? max(0, radius - portraitSize / 2 - 6) : 0)
         .modifier(reactionMenu(for: id))
+        .background {
+            if id == youID {
+                GeometryReader { geo in
+                    Color.clear.preference(key: YouPortraitFrameKey.self, value: geo.frame(in: .named("stepsScreen")))
+                }
+            }
+        }
         .position(x: x, y: y)
         .zIndex(selected ? 5 : (id == youID ? 3 : 1))
     }

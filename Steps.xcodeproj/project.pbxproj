@@ -8,6 +8,7 @@
 
 /* Begin PBXBuildFile section */
 		A1B2C3D4E5F60718293A4B0A /* StepsWidget.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F60718293A4B01 /* StepsWidget.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		V0RT3X01BUILDF0000000001 /* Vortex in Frameworks */ = {isa = PBXBuildFile; productRef = V0RT3X01PRODDEP000000001 /* Vortex */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -86,6 +87,7 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				V0RT3X01BUILDF0000000001 /* Vortex in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -140,6 +142,9 @@
 				1A2B3C4D5E6F708192A0B0C3 /* Steps */,
 			);
 			name = Steps;
+			packageProductDependencies = (
+				V0RT3X01PRODDEP000000001 /* Vortex */,
+			);
 			productName = Steps;
 			productReference = 1A2B3C4D5E6F708192A0B0C2 /* Steps.app */;
 			productType = "com.apple.product-type.application";
@@ -200,6 +205,9 @@
 			);
 			mainGroup = 1A2B3C4D5E6F708192A0B0C4;
 			minimizedProjectReferenceProxies = 1;
+			packageReferences = (
+				V0RT3X01PKGREF0000000001 /* XCRemoteSwiftPackageReference "Vortex" */,
+			);
 			preferredProjectObjectVersion = 77;
 			productRefGroup = 1A2B3C4D5E6F708192A0B0C5 /* Products */;
 			projectDirPath = "";
@@ -540,6 +548,25 @@
 			defaultConfigurationName = Release;
 		};
 /* End XCConfigurationList section */
+
+/* Begin XCRemoteSwiftPackageReference section */
+		V0RT3X01PKGREF0000000001 /* XCRemoteSwiftPackageReference "Vortex" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/twostraws/Vortex";
+			requirement = {
+				kind = exactVersion;
+				version = 1.0.6;
+			};
+		};
+/* End XCRemoteSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		V0RT3X01PRODDEP000000001 /* Vortex */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = V0RT3X01PKGREF0000000001 /* XCRemoteSwiftPackageReference "Vortex" */;
+			productName = Vortex;
+		};
+/* End XCSwiftPackageProductDependency section */
 	};
 	rootObject = 1A2B3C4D5E6F708192A0B0C0 /* Project object */;
 }

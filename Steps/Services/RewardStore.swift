@@ -9,6 +9,7 @@ final class RewardStore {
     private(set) var totals = WalkingLedger.Totals()
     private(set) var wallet = WalkWallet()
     private(set) var equipped = Set<WalkStyle>()
+    private(set) var coinSteps = 0
     private(set) var importing = false
     private(set) var healthStatus = "Checking Apple Health…"
     private(set) var cloudStatus = "Checking private iCloud…"
@@ -18,6 +19,47 @@ final class RewardStore {
     func recentRewards() -> [WalkingLedger.Progress] {
         guard countingFrom != nil else { return [] }
         return ledger.recentProgress(today: Date())
+    }
+
+    func streakHistory(months: Int = 3) -> [WalkingLedger.Progress] {
+        guard countingFrom != nil else { return [] }
+        return ledger.streakHistory(today: Date(), months: months)
+    }
+
+    func qualified(on date: Date) -> Bool {
+        if ledger.qualifies(on: WalkingLedger.index(date)) { return true }
+        return WalkingLedger.qualifies(max(ledger.recordedSteps(on: date), cachedSteps(on: date)))
+    }
+
+    private func cachedSteps(on date: Date) -> Int {
+        WeekSteps.cached(length: 40).first { Calendar.current.isDate($0.date, inSameDayAs: date) }?.steps ?? 0
+    }
+
+    func savedDailySteps(length: Int) -> [DaySteps] {
+        let calendar = Calendar.current
+        let today = calendar.startOfDay(for: Date())
+        let span = max(length, 1)
+        let cached = Dictionary(uniqueKeysWithValues: WeekSteps.cached(length: span).map { ($0.date, $0.steps) })
+        return (0..<span).compactMap { offset in
+            guard let date = calendar.date(byAdding: .day, value: -(span - 1) + offset, to: today) else { return nil }
+            let steps = max(ledger.recordedSteps(on: date), cached[date] ?? 0)
+            return DaySteps(date: date, steps: steps)
+        }
+    }
+
+    func loadDailySteps(length: Int) async -> [DaySteps] {
+        var days = savedDailySteps(length: length)
+        let calendar = Calendar.current
+        let today = calendar.startOfDay(for: Date())
+        guard let start = days.first?.date,
+              let end = calendar.date(byAdding: .day, value: 1, to: today),
+              HealthKitService.isAvailable else { return days }
+        _ = await HealthKitService.shared.requestReadAccess()
+        guard let fresh = await HealthKitService.shared.dailyStepCounts(from: start, to: end) else { return days }
+        days = days.map { day in
+            DaySteps(date: day.date, steps: max(day.steps, fresh[day.date] ?? 0))
+        }
+        return days
     }
     private var owner = UserDefaults.standard.string(forKey: "rewards.owner") ?? ""
     private var pending = false
@@ -40,6 +82,7 @@ final class RewardStore {
         try? dir.setResourceValues(values)
         directory = dir
         loadWallet()
+        loadCoinSteps()
     }
 
     private func prepareAccount() -> Bool {
@@ -71,6 +114,7 @@ final class RewardStore {
         ledger.alignSavedDays(accountStart: start)
         ledger.startCounting(on: WalkingLedger.index(start), today: lastDay)
         totals = ledger.totals(today: lastDay)
+        noteExistingSpends()
         publishAccessories()
         if persistLedger(), migrate {
             UserDefaults.standard.set(code, forKey: "rewards.migratedAccount")
@@ -119,6 +163,20 @@ final class RewardStore {
         UserDefaults.standard.set(equipped.map(\.rawValue), forKey: styleKey)
     }
 
+    private func loadCoinSteps() {
+        let today = WalkCache.dayKey(Date())
+        if UserDefaults.standard.string(forKey: "rewards.coinSteps.day") == today {
+            coinSteps = UserDefaults.standard.integer(forKey: "rewards.coinSteps.count")
+        } else {
+            coinSteps = 0
+        }
+    }
+
+    private func saveCoinSteps() {
+        UserDefaults.standard.set(WalkCache.dayKey(Date()), forKey: "rewards.coinSteps.day")
+        UserDefaults.standard.set(coinSteps, forKey: "rewards.coinSteps.count")
+    }
+
     func record(_ days: [DaySteps], goal: Int) {
         guard prepareAccount() else { return }
         let today = WalkingLedger.index(Date())
@@ -136,6 +194,7 @@ final class RewardStore {
             saveWallet()
             sync()
         }
+        noteExistingSpends()
     }
 
     func refresh(force: Bool = false) async {
@@ -248,6 +307,51 @@ final class RewardStore {
         persistLedger()
     }
 
+    func spendCoinForStep() -> Bool {
+        guard wallet.spendCoinForStep() else { return false }
+        saveWallet()
+        recordSpend()
+        sync()
+        return true
+    }
+
+    func recordSpend() {
+        guard prepareAccount() else { return }
+        noteExistingSpends()
+    }
+
+    private func coinsSpent() -> Int {
+        wallet.stepSpends + wallet.owned.reduce(0) { $0 + $1.cost }
+    }
+
+    private func noteExistingSpends() {
+        let today = WalkingLedger.index(Date())
+        let spent = coinsSpent()
+        var changed = false
+        func keep(_ event: WalkingLedger.Event, earned: Bool) {
+            guard earned, totals.badgeDays[event]?.isEmpty != false else { return }
+            ledger.unlock(event, day: today, today: today)
+            changed = true
+        }
+        keep(.firstCoin, earned: spent >= 1)
+        keep(.nestEgg, earned: wallet.earned >= 100 && spent < 10)
+        if spent > 100 {
+            keep(.spender, earned: true)
+        } else if totals.badgeDays[.spender]?.isEmpty == false {
+            ledger.revoke(.spender)
+            changed = true
+        }
+        guard changed else { return }
+        totals = ledger.totals(today: lastDay)
+        persistLedger()
+    }
+
+    func creditCoinStep() {
+        loadCoinSteps()
+        coinSteps += 1
+        saveCoinSteps()
+    }
+
     func select(_ item: WalkStyle) {
         if wallet.owned.contains(item) {
             if equipped.contains(item) { equipped.remove(item) } else { equipped.insert(item) }
@@ -262,6 +366,9 @@ final class RewardStore {
         activeCode = nil
         countingFrom = nil
         totals = .init()
+        coinSteps = 0
+        UserDefaults.standard.removeObject(forKey: "rewards.coinSteps.day")
+        UserDefaults.standard.removeObject(forKey: "rewards.coinSteps.count")
         revision += 1
         owner = ""
         UserDefaults.standard.removeObject(forKey: "rewards.owner")
@@ -317,6 +424,7 @@ final class RewardStore {
                     wallet = wallet.merged(with: next)
                     if let purchase { equipped.insert(purchase) }
                     saveWallet()
+                    noteExistingSpends()
                     cloudStatus = "Coin balance and unlocks synced with private iCloud."
                     return
                 }

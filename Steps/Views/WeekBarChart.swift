@@ -13,6 +13,7 @@ struct WeekBarChart: View {
     var selected: Date
     var friends: [FriendWeekMark] = []
     var rewards: Binding<RewardSelection?>?
+    var onSpendCoin: (CGRect) -> Void = { _ in }
     @AppStorage("steps.week.showGraph") private var showGraph = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var onEditGroup: (String) -> Void
@@ -46,7 +47,7 @@ struct WeekBarChart: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             if let rewards, !showGraph {
-                RewardCards(selection: rewards)
+                RewardCards(selection: rewards, onSpendCoin: onSpendCoin)
                     .frame(height: chartHeight)
             } else {
                 accessibleWeek

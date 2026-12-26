@@ -39,7 +39,7 @@ struct WalkingLedger: Codable {
     enum Event: String, Codable, Hashable, CaseIterable {
         case early, weekend, storm, cheer, back, double
         case lunch, night, photoFinish, together, response, personalBest
-        case comebackKid, week, month, century
+        case comebackKid, week, month, century, firstCoin, nestEgg, spender
     }
 
     // Build 62 saved just the most recent date for each timed or social award.
@@ -50,6 +50,11 @@ struct WalkingLedger: Codable {
         guard let firstDay, day >= firstDay, day <= today else { return }
         if recordedDays == nil { recordedDays = [:] }
         recordedDays?[event, default: []].insert(day)
+    }
+
+    mutating func revoke(_ event: Event) {
+        recordedDays?[event] = nil
+        eventDays?[event] = nil
     }
 
     static func groupFinished(_ members: [String], completed: Set<String>) -> Bool {
@@ -118,6 +123,12 @@ struct WalkingLedger: Codable {
     }
 
     func qualifies(on day: Int) -> Bool { credits[day]?.qualifies == true }
+
+    func recordedSteps(on date: Date) -> Int {
+        guard let credit = credits[Self.index(date)] else { return 0 }
+        if let exact = credit.exactSteps { return exact }
+        return credit.thousands * 1_000
+    }
 
 
     mutating func recordTimedAwards(_ events: TimedAwards, today: Int) {
@@ -190,6 +201,18 @@ struct WalkingLedger: Codable {
         guard let firstDay else { return [] }
         let end = Self.index(today)
         let start = max(firstDay, end - 6)
+        return progress(from: start, through: end, today: today)
+    }
+
+    /// Streak length on each day in the last `months` months. A missed past day is 0.
+    func streakHistory(today: Date, months: Int = 3) -> [Progress] {
+        let calendar = Calendar.current
+        let todayStart = calendar.startOfDay(for: today)
+        guard let windowStart = calendar.date(byAdding: .month, value: -months, to: todayStart) else { return [] }
+        return progress(from: Self.index(windowStart), through: Self.index(todayStart), today: todayStart)
+    }
+
+    private func progress(from start: Int, through end: Int, today: Date) -> [Progress] {
         guard start <= end else { return [] }
         var days = credits.lazy.filter { $0.key < start && $0.value.qualifies }.count
         var run = 0
@@ -278,7 +301,21 @@ enum WalkStyle: String, CaseIterable, Codable, Identifiable {
 struct WalkWallet: Codable, Equatable {
     var earned = 0
     var owned = Set<WalkStyle>()
-    var balance: Int { max(0, earned - owned.reduce(0) { $0 + $1.cost }) }
+    var stepSpends = 0
+    var balance: Int { max(0, earned - owned.reduce(0) { $0 + $1.cost } - stepSpends) }
+
+    init(earned: Int = 0, owned: Set<WalkStyle> = [], stepSpends: Int = 0) {
+        self.earned = earned
+        self.owned = owned
+        self.stepSpends = stepSpends
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        earned = try container.decodeIfPresent(Int.self, forKey: .earned) ?? 0
+        owned = try container.decodeIfPresent(Set<WalkStyle>.self, forKey: .owned) ?? []
+        stepSpends = try container.decodeIfPresent(Int.self, forKey: .stepSpends) ?? 0
+    }
 
     mutating func buy(_ style: WalkStyle) -> Bool {
         guard !owned.contains(style), balance >= style.cost else { return false }
@@ -286,7 +323,17 @@ struct WalkWallet: Codable, Equatable {
         return true
     }
 
+    mutating func spendCoinForStep() -> Bool {
+        guard balance >= 1 else { return false }
+        stepSpends += 1
+        return true
+    }
+
     func merged(with other: Self) -> Self {
-        Self(earned: max(earned, other.earned), owned: owned.union(other.owned))
+        Self(
+            earned: max(earned, other.earned),
+            owned: owned.union(other.owned),
+            stepSpends: max(stepSpends, other.stepSpends)
+        )
     }
 }

@@ -22,7 +22,7 @@ enum TodaySummaryRow {
 }
 
 enum RewardMetric: String, CaseIterable {
-    case streak = "Streak", days = "Days >10K", coins = "Coins", awards = "Awards"
+    case streak = "Streak", days = "Habits", coins = "Coins", awards = "Awards"
 
     var icon: String {
         switch self {
@@ -55,7 +55,7 @@ enum RewardMetric: String, CaseIterable {
     var caption: String {
         switch self {
         case .streak: "Consecutive days over 10,000 steps"
-        case .days: "Total qualifying days by date"
+        case .days: "Daily steps over the days you choose"
         case .coins: "Coins earned by source"
         case .awards: "Badges earned"
         }
@@ -110,26 +110,60 @@ private struct RewardSurface: View {
 
 struct RewardCards: View {
     @Binding var selection: RewardSelection?
+    var onSpendCoin: (CGRect) -> Void = { _ in }
 
     var body: some View {
         HStack(spacing: 7) {
             ForEach(RewardMetric.allCases, id: \.self) { metric in
                 GeometryReader { proxy in
-                    Button {
-                        selection = RewardSelection(metric: metric, frame: proxy.frame(in: .named("stepsScreen")))
-                    } label: {
-                        Self.face(metric)
-                            .background(RewardSurface(tint: metric.tint, radius: 18))
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("\(metric.rawValue), \(metric.value.formatted())")
-                    .accessibilityHint(metric == .awards ? "Show badge collection" : "Show chart")
-                    .opacity(selection?.metric == metric ? 0 : 1)
+                    let frame = proxy.frame(in: .named("stepsScreen"))
+                    card(metric, frame: frame)
+                        .opacity(selection?.metric == metric ? 0 : 1)
+                        .background {
+                            if metric == .coins {
+                                Color.clear.preference(key: CoinCardFrameKey.self, value: frame)
+                            }
+                        }
                 }
             }
         }
         .padding(.vertical, 4)
+    }
+
+    @ViewBuilder
+    private func card(_ metric: RewardMetric, frame: CGRect) -> some View {
+        let face = Self.face(metric)
+            .background(RewardSurface(tint: metric.tint, radius: 18))
+            .contentShape(Rectangle())
+        if metric == .coins {
+            face
+                .onTapGesture {
+                    selection = RewardSelection(metric: metric, frame: frame)
+                }
+                .highPriorityGesture(
+                    DragGesture(minimumDistance: 18)
+                        .onEnded { value in
+                            let up = value.translation.height < -36
+                            let vertical = abs(value.translation.height) > abs(value.translation.width)
+                            if up && vertical { onSpendCoin(frame) }
+                        }
+                )
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("Coins, \(metric.value.formatted())")
+                .accessibilityHint("Opens the coin stack. Swipe up to spend a coin for a step.")
+                .accessibilityAddTraits(.isButton)
+                .accessibilityAction { selection = RewardSelection(metric: metric, frame: frame) }
+                .accessibilityAction(named: "Spend a coin for a step") { onSpendCoin(frame) }
+        } else {
+            Button {
+                selection = RewardSelection(metric: metric, frame: frame)
+            } label: {
+                face
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("\(metric.rawValue), \(metric.value.formatted())")
+            .accessibilityHint(metric == .awards ? "Show badge collection" : metric == .streak ? "Show streak flame" : metric == .days ? "Show daily steps" : "Show chart")
+        }
     }
 
     static func coinLabel(_ balance: Int) -> String {
@@ -165,6 +199,13 @@ struct RewardCards: View {
     }
 }
 
+private struct HabitsDrawerHeightKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
+    }
+}
+
 struct RewardOverlay: View {
     let selection: RewardSelection
     let friends: FriendStore
@@ -173,6 +214,11 @@ struct RewardOverlay: View {
     @State private var expanded = false
     @State private var showRewards = false
     @State private var badge: WalkingBadge?
+    @State private var shownCoins = 0
+    @State private var coinReplay = 0
+    @State private var coinPour: Task<Void, Never>?
+    @State private var habitsDrawerHeight: CGFloat = 420
+    @State private var streakPicked: Date?
 
     private var metric: RewardMetric { selection.metric }
     private var motion: Animation {
@@ -182,8 +228,14 @@ struct RewardOverlay: View {
     var body: some View {
         GeometryReader { geo in
             let source = selection.frame
-            let size = CGSize(width: min(geo.size.width - 32, 460), height: min(geo.size.height - 24, metric == .awards ? 650 : 380))
+            let overlayCap: CGFloat = metric == .awards ? 650 : metric == .coins ? 640 : metric == .days ? 720 : metric == .streak ? 700 : 380
+            let drawerHeight = min(geo.size.height - 28, max(habitsDrawerHeight, 280))
+            let size = CGSize(
+                width: min(geo.size.width - 32, 460),
+                height: metric == .days ? drawerHeight : min(geo.size.height - 24, overlayCap)
+            )
             let large = expanded || reduceMotion
+            let bottomDrawer = metric == .days
             Color.black.opacity(expanded ? 0.72 : 0)
                 .ignoresSafeArea()
                 .contentShape(Rectangle())
@@ -198,24 +250,42 @@ struct RewardOverlay: View {
                 }
                 .overlay {
                     detail
-                        .frame(width: size.width, height: size.height)
+                        .frame(width: size.width, alignment: .top)
+                        .fixedSize(horizontal: false, vertical: bottomDrawer)
+                        .background {
+                            if bottomDrawer {
+                                GeometryReader { proxy in
+                                    Color.clear.preference(key: HabitsDrawerHeightKey.self, value: proxy.size.height)
+                                }
+                            }
+                        }
+                        .frame(width: size.width, height: large ? size.height : source.height, alignment: .top)
                         .opacity(expanded ? 1 : 0)
                 }
                 .clipShape(RoundedRectangle(cornerRadius: large ? 30 : 18, style: .continuous))
                 .frame(width: large ? size.width : source.width, height: large ? size.height : source.height)
                 .position(x: large ? geo.size.width / 2 : source.midX,
-                          y: large ? geo.size.height / 2 : source.midY)
+                          y: large ? (bottomDrawer ? geo.size.height - size.height / 2 - 12 : geo.size.height / 2) : source.midY)
+                .animation(motion, value: size.height)
                 .opacity(reduceMotion && !expanded ? 0 : 1)
                 .simultaneousGesture(DragGesture(minimumDistance: 16).onEnded {
                     // Leave vertical drags inside the badge grid for scrolling.
-                    if badge == nil && $0.translation.height > 55 && (metric != .awards || $0.startLocation.y < 104) { close() }
+                    if badge == nil && $0.translation.height > 55 && ((metric != .awards && metric != .days && metric != .streak) || $0.startLocation.y < 104) { close() }
                 })
         }
-        .onAppear { withAnimation(motion) { expanded = true } }
+        .onAppear {
+            withAnimation(motion) { expanded = true }
+            if metric == .coins { pourCoins() }
+        }
         .accessibilityAction(.escape) {
             if badge == nil { close() } else { selectBadge(nil) }
         }
         .sheet(isPresented: $showRewards) { RewardsView(friends: friends) }
+        .onDisappear { coinPour?.cancel() }
+        .onPreferenceChange(HabitsDrawerHeightKey.self) { height in
+            guard metric == .days, height > 0 else { return }
+            habitsDrawerHeight = height
+        }
     }
 
     private func selectBadge(_ value: WalkingBadge?) {
@@ -270,26 +340,125 @@ struct RewardOverlay: View {
                             .transition(reduceMotion ? .opacity : .scale(scale: 0.84).combined(with: .opacity))
                     }
                 }
+            } else if metric == .coins {
+                coinsDetail
+            } else if metric == .streak {
+                streakDetail
+            } else if metric == .days {
+                HabitsChart()
             } else {
-                Text(metric.value.formatted())
-                    .font(.system(size: 48, weight: .bold, design: .rounded))
-                    .monospacedDigit()
+                HStack(spacing: 12) {
+                    Text(metric.value.formatted())
+                        .font(.system(size: 48, weight: .bold, design: .rounded))
+                        .monospacedDigit()
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.65)
+                }
                 Text(metric.caption)
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(.secondary)
                 chart
             }
-            if metric == .coins {
-                Button { showRewards = true } label: {
-                    Label("Walking rewards", systemImage: "chevron.right.circle")
-                        .font(.subheadline.bold())
-                        .frame(maxWidth: .infinity, minHeight: 44)
-                }
-                .tint(metric.tint)
-            }
         }
         .padding(20)
         .foregroundStyle(.white)
+    }
+
+    private var streakDetail: some View {
+        let streak = metric.value
+        let totals = RewardStore.shared.totals
+        let history = RewardStore.shared.streakHistory()
+        let status = streak == 0
+            ? "Walk 10,000 steps to start a streak"
+            : totals.countedToday ? "Today counts" : "Reach 10,000 to keep it going"
+        let picked = history.first { day in
+            streakPicked.map { Calendar.current.isDate(day.date, inSameDayAs: $0) } ?? false
+        } ?? history.last
+        return VStack(spacing: 8) {
+            Text(streak.formatted())
+                .font(.system(size: 48, weight: .bold, design: .rounded))
+                .monospacedDigit()
+                .frame(maxWidth: .infinity)
+            Text(status)
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity)
+            StreakFlame(playing: expanded && streak > 0, streak: streak)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .saturation(streak > 0 ? 1 : 0)
+                .opacity(streak > 0 ? 1 : 0.42)
+                .accessibilityHidden(true)
+            Text(picked.map { "\($0.date.formatted(.dateTime.weekday(.abbreviated).month(.abbreviated).day()))  \($0.streak)-day streak" } ?? "Streak history")
+                .font(.subheadline.weight(.semibold))
+                .monospacedDigit()
+                .frame(maxWidth: .infinity)
+            StreakHistoryChart(days: history, selected: $streakPicked)
+                .frame(height: 118)
+            if totals.longest > 0 {
+                Text("Best \(totals.longest.formatted())")
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Streak \(streak.formatted()). \(status)")
+    }
+
+    private var coinsDetail: some View {
+        VStack(spacing: 8) {
+            Text(shownCoins.formatted())
+                .font(.system(size: 48, weight: .bold, design: .rounded))
+                .monospacedDigit()
+                .contentTransition(.numericText())
+                .frame(maxWidth: .infinity)
+            Text("Available to spend")
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity)
+            CoinStackView(balance: metric.value, replayToken: coinReplay) {
+                pourCoins()
+            }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("\(metric.value.formatted()) coins")
+                .accessibilityHint("Plays the coin pour again")
+                .accessibilityAddTraits(.isButton)
+                .accessibilityAction {
+                    coinReplay += 1
+                    pourCoins()
+                }
+            Button { showRewards = true } label: {
+                Label("Spend coins", systemImage: "bag.fill")
+                    .font(.headline)
+                    .frame(maxWidth: .infinity, minHeight: 48)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(.yellow)
+            .foregroundStyle(.black)
+        }
+    }
+
+    private func pourCoins() {
+        coinPour?.cancel()
+        let target = metric.value
+        if reduceMotion || target <= 0 {
+            shownCoins = target
+            return
+        }
+        shownCoins = 0
+        coinPour = Task { @MainActor in
+            let steps = min(max(target, 1), 32)
+            let slice = 2.15 / Double(steps)
+            try? await Task.sleep(nanoseconds: 280_000_000)
+            for step in 1...steps {
+                guard !Task.isCancelled else { return }
+                withAnimation(.easeOut(duration: slice)) {
+                    shownCoins = target * step / steps
+                }
+                try? await Task.sleep(nanoseconds: UInt64(slice * 1_000_000_000))
+            }
+            shownCoins = target
+        }
     }
 
     private var chart: some View {
@@ -372,6 +541,9 @@ extension WalkingBadge {
         case .week: "On Fire"
         case .month: "Trailblazer"
         case .century: "Centurion"
+        case .firstCoin: "First Coin"
+        case .nestEgg: "Nest Egg"
+        case .spender: "Big Spender"
         }
     }
 
@@ -393,6 +565,9 @@ extension WalkingBadge {
         case .week: ("flame.fill", .orange, .red, .yellow, 14)
         case .month: ("mountain.2.fill", .blue, .purple, .white, 6)
         case .century: ("crown.fill", .purple, .indigo, .yellow, 10)
+        case .firstCoin: ("dollarsign.circle.fill", .yellow, .orange, .white, 12)
+        case .nestEgg: ("lock.fill", .mint, .teal, .white, 8)
+        case .spender: ("bag.fill", .yellow, .orange, .brown, 8)
         }
     }
 
@@ -414,6 +589,9 @@ extension WalkingBadge {
         case .week: "Go over 10,000 steps for 7 days in a row."
         case .month: "Go over 10,000 steps for 30 days in a row."
         case .century: "Go over 10,000 steps for 100 days in a row."
+        case .firstCoin: "Spend a coin."
+        case .nestEgg: "Earn 100 coins and spend fewer than 10."
+        case .spender: "Spend more than 100 coins."
         }
     }
 
@@ -663,5 +841,196 @@ private struct RewardsView: View {
         } header: { Text("Walks with friends") } footer: {
             Text("Send each friend one Nudge below 10,000 steps and one Congrats when they reach 10,000. Both reset at their local midnight. Waiting means today’s steps haven’t synced yet. Streaks show consecutive days above 10,000 steps we can verify from shared steps. Your friends may have longer streaks.")
         }
+    }
+}
+
+private struct StreakHistoryChart: View {
+    let days: [WalkingLedger.Progress]
+    @Binding var selected: Date?
+
+    var body: some View {
+        let peak = days.map(\.streak).max() ?? 0
+        let top = max(peak, 1)
+        let marks = yMarks(top: top)
+        return GeometryReader { geo in
+            let axis: CGFloat = 18
+            let yWidth: CGFloat = 22
+            let plot = max(8, geo.size.height - axis)
+            let plotWidth = max(8, geo.size.width - yWidth)
+            VStack(spacing: 4) {
+                HStack(alignment: .bottom, spacing: 4) {
+                    ZStack(alignment: .bottom) {
+                        HStack(alignment: .bottom, spacing: 0.5) {
+                            ForEach(Array(days.enumerated()), id: \.offset) { _, day in
+                                let fraction = CGFloat(day.streak) / CGFloat(top)
+                                let chosenDate = selected ?? days.last?.date
+                                let chosen = chosenDate.map { Calendar.current.isDate(day.date, inSameDayAs: $0) } ?? false
+                                RoundedRectangle(cornerRadius: 1, style: .continuous)
+                                    .fill(day.streak > 0 ? Color.orange : Color.orange.opacity(0.16))
+                                    .frame(maxWidth: .infinity)
+                                    .frame(height: day.streak > 0 ? max(3, plot * fraction) : 2)
+                                    .overlay {
+                                        if chosen {
+                                            RoundedRectangle(cornerRadius: 1, style: .continuous)
+                                                .stroke(Color.white, lineWidth: 1.5)
+                                        }
+                                    }
+                                    .accessibilityLabel("\(day.date.formatted(.dateTime.month(.abbreviated).day())), \(day.streak)-day streak")
+                            }
+                        }
+                        .frame(maxHeight: .infinity, alignment: .bottom)
+                        ForEach(marks, id: \.self) { mark in
+                            let y = plot * (1 - CGFloat(mark) / CGFloat(top))
+                            Path { path in
+                                path.move(to: CGPoint(x: 0, y: y))
+                                path.addLine(to: CGPoint(x: plotWidth, y: y))
+                            }
+                            .stroke(Color.white.opacity(0.4), style: StrokeStyle(lineWidth: 1, lineCap: .round, dash: [3, 4]))
+                            .allowsHitTesting(false)
+                        }
+                    }
+                    .frame(width: plotWidth, height: plot)
+                    .contentShape(Rectangle())
+                    .gesture(
+                        DragGesture(minimumDistance: 0)
+                            .onChanged { value in pick(at: value.location.x, width: plotWidth) }
+                            .onEnded { value in pick(at: value.location.x, width: plotWidth) }
+                    )
+                    yAxis(marks: marks, top: top, height: plot)
+                        .frame(width: yWidth - 4, height: plot)
+                }
+                xAxis(width: plotWidth)
+                    .frame(width: plotWidth, height: axis - 4, alignment: .leading)
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Streak count for each day over the last 3 months")
+    }
+
+    private func pick(at x: CGFloat, width: CGFloat) {
+        guard !days.isEmpty, width > 0 else { return }
+        let index = min(max(Int((x / width) * CGFloat(days.count)), 0), days.count - 1)
+        selected = days[index].date
+    }
+
+    private func yMarks(top: Int) -> [Int] {
+        if top <= 4 { return Array(1...top) }
+        let step = top <= 12 ? 3 : top <= 30 ? 5 : top <= 60 ? 10 : 20
+        var marks = Array(stride(from: step, through: top, by: step))
+        if marks.last != top { marks.append(top) }
+        return marks
+    }
+
+    private func yAxis(marks: [Int], top: Int, height: CGFloat) -> some View {
+        ZStack(alignment: .topTrailing) {
+            ForEach(marks, id: \.self) { mark in
+                Text(mark.formatted())
+                    .font(.system(size: 9, weight: .medium))
+                    .foregroundStyle(Color.white.opacity(0.85))
+                    .fixedSize()
+                    .offset(y: height * (1 - CGFloat(mark) / CGFloat(top)) - 6)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+        .allowsHitTesting(false)
+    }
+
+    private func xAxis(width: CGFloat) -> some View {
+        ZStack(alignment: .topLeading) {
+            ForEach(axisMarks, id: \.self) { date in
+                Text(axisLabel(date))
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .fixedSize()
+                    .alignmentGuide(.leading) { guide in
+                        let index = days.firstIndex { Calendar.current.isDate($0.date, inSameDayAs: date) } ?? 0
+                        let center = (CGFloat(index) + 0.5) / CGFloat(max(days.count, 1)) * width
+                        if Calendar.current.isDate(date, inSameDayAs: days.first?.date ?? .distantPast) { return 0 }
+                        if Calendar.current.isDate(date, inSameDayAs: days.last?.date ?? .distantPast) { return guide.width - width }
+                        return guide.width / 2 - center
+                    }
+            }
+        }
+        .frame(width: width, alignment: .leading)
+    }
+
+    private var axisMarks: [Date] {
+        guard let first = days.first?.date, let last = days.last?.date else { return [] }
+        var marks = [first]
+        let calendar = Calendar.current
+        // Keep month ticks clear of the wider first/last date labels.
+        let gap = 12
+        for (index, day) in days.enumerated() where calendar.component(.day, from: day.date) == 1 {
+            if index >= gap && index <= days.count - gap {
+                marks.append(day.date)
+            }
+        }
+        if !calendar.isDate(marks.last ?? last, inSameDayAs: last) { marks.append(last) }
+        return marks
+    }
+
+    private func axisLabel(_ date: Date) -> String {
+        if Calendar.current.isDate(date, inSameDayAs: days.first?.date ?? .distantPast)
+            || Calendar.current.isDate(date, inSameDayAs: days.last?.date ?? .distantPast) {
+            return date.formatted(.dateTime.month(.abbreviated).day())
+        }
+        return date.formatted(.dateTime.month(.abbreviated))
+    }
+}
+
+private struct StreakFlame: View {
+    let playing: Bool
+    var streak: Int = 1
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var phase
+
+    var body: some View {
+        let animate = playing && !reduceMotion && phase == .active
+        let heat = streak <= 0 ? 0.55 : min(1.18, 0.62 + 0.11 * log2(Double(max(streak, 1))))
+        TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !animate)) { tick in
+            let t = animate ? tick.date.timeIntervalSinceReferenceDate : 0
+            Canvas { context, size in
+                let scale = min(size.width, size.height) / 100 * heat
+                context.translateBy(x: size.width / 2, y: size.height / 2 + 8)
+                context.scaleBy(x: scale, y: scale)
+                let center = CGPoint(x: 0, y: 12)
+                context.fill(Path(ellipseIn: CGRect(x: -50, y: -38, width: 100, height: 100)),
+                             with: .radialGradient(Gradient(colors: [.orange.opacity(0.55), .red.opacity(0)]),
+                                                   center: center, startRadius: 4, endRadius: 50))
+                for i in 0..<7 {
+                    let seed = Double(i)
+                    let age = CGFloat((t * (0.67 + seed * 0.042) + seed * 0.382).truncatingRemainder(dividingBy: 1))
+                    let drift = CGFloat(sin(t * 3 + seed * 9)) * 5
+                    let x = (i.isMultiple(of: 2) ? -1.0 : 1.0) * (21 + 12 * age) + drift
+                    let r = 1.9 - age
+                    let ember = CGRect(x: x, y: 15 - age * 64, width: r, height: 2.2 * r)
+                    context.fill(Path(ellipseIn: ember), with: .color(.yellow.opacity(Double(1 - age))))
+                }
+                for layer in 0..<3 {
+                    let time = t + Double(layer) * 0.37
+                    let bend = CGFloat(sin(time * 5.3) * 5 + sin(time * 9.2) * 2)
+                    let lift = CGFloat(sin(time * 7) * 3 + cos(time * 11) * 2)
+                    var fire = context
+                    fire.translateBy(x: 0, y: 40)
+                    fire.scaleBy(x: [1.0, 0.71, 0.39][layer], y: [1.0, 0.71, 0.42][layer])
+                    var path = Path()
+                    path.move(to: .zero)
+                    path.addCurve(to: CGPoint(x: -25, y: -52 + lift),
+                                  control1: CGPoint(x: -28, y: 0), control2: CGPoint(x: -35, y: -30))
+                    path.addQuadCurve(to: CGPoint(x: -16, y: -35), control: CGPoint(x: -25, y: -41))
+                    path.addCurve(to: CGPoint(x: bend - 7, y: -83 + lift),
+                                  control1: CGPoint(x: -20, y: -57), control2: CGPoint(x: 1 + bend, y: -55))
+                    path.addCurve(to: CGPoint(x: 15, y: -32),
+                                  control1: CGPoint(x: 13 + bend, y: -68), control2: CGPoint(x: 19, y: -53))
+                    path.addQuadCurve(to: CGPoint(x: 23, y: -55 - lift), control: CGPoint(x: 25, y: -42))
+                    path.addCurve(to: .zero, control1: CGPoint(x: 40, y: -25), control2: CGPoint(x: 25, y: 0))
+                    let colors: [[Color]] = [[.red, .orange], [.orange, .yellow], [.yellow, .white]]
+                    fire.fill(path, with: .linearGradient(Gradient(colors: colors[layer]),
+                                                          startPoint: CGPoint(x: 0, y: -75), endPoint: .zero))
+                }
+            }
+        }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
     }
 }

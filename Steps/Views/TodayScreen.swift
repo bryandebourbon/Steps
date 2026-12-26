@@ -8,7 +8,7 @@ struct TodayScreen: View {
     @Environment(AccountStore.self) private var account
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var showGroupSteps = false
+    @State private var showGroupSteps = true
     @State private var selectedReward: RewardSelection?
     @State private var showFriends = false
     @AppStorage("steps.chart.showWeather") private var showWeather = true
@@ -39,6 +39,12 @@ struct TodayScreen: View {
     @State private var showChartSettings = false
     @AppStorage(ChartBars.coloredKey, store: UserDefaults(suiteName: StepGoal.suite))
     private var coloredWeekBars = false
+    @State private var coinCardFrame: CGRect = .zero
+    @State private var youPortraitFrame: CGRect = .zero
+    @State private var stepCountFrame: CGRect = .zero
+    @State private var coinFlights: [CoinFlight] = []
+    @State private var stepsGlow = false
+    @State private var portraitCatch = false
 
 
     var body: some View {
@@ -158,7 +164,24 @@ struct TodayScreen: View {
                 }
             }
         }
+        .overlay {
+            ForEach(coinFlights) { flight in
+                CoinFlightView(flight: flight) {
+                    landCoinFlight(flight.id)
+                }
+            }
+            if portraitCatch, youPortraitFrame != .zero {
+                CoinToken()
+                    .frame(width: 22, height: 22)
+                    .position(x: youPortraitFrame.midX, y: youPortraitFrame.minY - 4)
+                    .transition(.scale.combined(with: .opacity))
+                    .allowsHitTesting(false)
+            }
+        }
         .coordinateSpace(name: "stepsScreen")
+        .onPreferenceChange(CoinCardFrameKey.self) { coinCardFrame = $0 }
+        .onPreferenceChange(YouPortraitFrameKey.self) { youPortraitFrame = $0 }
+        .onPreferenceChange(StepCountFrameKey.self) { stepCountFrame = $0 }
         .onPreferenceChange(TenKOriginKey.self) {
             tenKOrigin = $0
             celebrateTenKIfNeeded()
@@ -312,7 +335,7 @@ struct TodayScreen: View {
             if store.isScrubbing, let steps = store.displayPoint?.cumulativeSteps {
                 return onScreen(steps)
             }
-            return onScreen(store.day?.stats.steps ?? 0)
+            return onScreen((store.day?.stats.steps ?? 0) + RewardStore.shared.coinSteps)
         }
         if let pastScrub, let pastDay, let point = pastDay.point(nearestTo: pastScrub) {
             return onScreen(point.cumulativeSteps)
@@ -323,6 +346,58 @@ struct TodayScreen: View {
     /// A one-day total no person can walk stays off the headline.
     private func onScreen(_ steps: Int) -> Int {
         StepGoal.possible(steps) ? steps : 0
+    }
+
+    private func nudgeNote(_ note: String) -> some View {
+        Button(note) {
+            guard let url = URL(string: UIApplication.openNotificationSettingsURLString) else { return }
+            UIApplication.shared.open(url)
+        }
+        .buttonStyle(.plain)
+        .font(.system(size: 12, weight: .medium))
+        .foregroundStyle(Color.white.opacity(0.72))
+        .multilineTextAlignment(.leading)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 20)
+        .padding(.bottom, 4)
+    }
+
+    private func progressChart(for day: WalkDay) -> some View {
+        ProgressChartView(
+            day: chartDay(today: day),
+            scrubDate: viewingToday ? store.scrubDate : pastScrub,
+            weather: showWeather && viewingToday ? weather : nil,
+            weatherDays: showWeather && !store.usingSample ? week : nil,
+            onWeatherDay: selectDay,
+            weatherRefreshFailed: showWeather && viewingToday && weatherRefreshFailed,
+            onWeatherRetry: {
+                weather = .loading
+                weatherRetry += 1
+            },
+            celebrating: showTenKConfetti && viewingToday,
+            showCongratulations: showCongratulations && viewingToday,
+            burstID: confettiID,
+            friends: chartFriends,
+            userName: friends.displayName,
+            userPhoto: account.photo,
+            portraits: friends.memberPhotos,
+            onBegin: beginScrub(at:),
+            onChange: updateScrub(at:),
+            onEnd: endScrub,
+            received: viewingToday && !store.usingSample ? friends.receivedToday : .init(),
+            sentBadges: { viewingToday ? friends.sentBadges(to: $0) : .init() },
+            availableReaction: { friends.availableReaction(to: $0) },
+            onReaction: { code, reaction in
+                await friends.send(reaction, to: code)
+            },
+            onHoldYou: openAccount
+        )
+        .task(id: friends.friends.map(\.id).joined(separator: ",")) {
+            for friend in friends.friends {
+                await friends.loadMemberPhoto(recordName: friend.id)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private func readyContent(_ day: WalkDay) -> some View {
@@ -337,17 +412,7 @@ struct TodayScreen: View {
                     groupSteps.transition(.opacity)
                 }
                 if let note = friends.nudgeDeliveryNote {
-                    Button(note) {
-                        guard let url = URL(string: UIApplication.openNotificationSettingsURLString) else { return }
-                        UIApplication.shared.open(url)
-                    }
-                    .buttonStyle(.plain)
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(Color.white.opacity(0.72))
-                    .multilineTextAlignment(.leading)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 20)
-                    .padding(.bottom, 4)
+                    nudgeNote(note)
                 }
                 if store.usingSample {
                     Button("Use live steps", action: store.useLiveWalk)
@@ -357,41 +422,7 @@ struct TodayScreen: View {
                         .padding(.horizontal, 20)
                         .padding(.bottom, 4)
                 }
-                ProgressChartView(
-                    day: chartDay(today: day),
-                    scrubDate: viewingToday ? store.scrubDate : pastScrub,
-                    weather: showWeather && viewingToday ? weather : nil,
-                    weatherDays: showWeather && !store.usingSample ? week : nil,
-                    onWeatherDay: selectDay,
-                    weatherRefreshFailed: showWeather && viewingToday && weatherRefreshFailed,
-                    onWeatherRetry: {
-                        weather = .loading
-                        weatherRetry += 1
-                    },
-                    celebrating: showTenKConfetti && viewingToday,
-                    showCongratulations: showCongratulations && viewingToday,
-                    burstID: confettiID,
-                    friends: chartFriends,
-                    userName: friends.displayName,
-                    userPhoto: account.photo,
-                    portraits: friends.memberPhotos,
-                    onBegin: beginScrub(at:),
-                    onChange: updateScrub(at:),
-                    onEnd: endScrub,
-                    received: viewingToday && !store.usingSample ? friends.receivedToday : .init(),
-                    sentBadges: { viewingToday ? friends.sentBadges(to: $0) : .init() },
-                    availableReaction: { friends.availableReaction(to: $0) },
-                    onReaction: { code, reaction in
-                        await friends.send(reaction, to: code)
-                    },
-                    onHoldYou: openAccount
-                )
-                .task(id: friends.friends.map(\.id).joined(separator: ",")) {
-                    for friend in friends.friends {
-                        await friends.loadMemberPhoto(recordName: friend.id)
-                    }
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                progressChart(for: day)
                 weekBars(chartHeight: (sixth + 22) * 0.8, showStats: !store.usingSample && day.source != .sample)
                     .frame(height: (sixth + 22) * 0.8 + 52)
                     .padding(.top, 16)
@@ -399,18 +430,7 @@ struct TodayScreen: View {
             }
             .frame(width: geo.size.width, height: geo.size.height, alignment: .top)
 
-            if viewingToday {
-                ScrollView(.vertical) { content }
-                    .scrollIndicators(.hidden)
-                    .scrollBounceBehavior(.always, axes: .vertical)
-                    .refreshable {
-                        if let request = weatherRequest {
-                            await updateWeather(request, forceRefresh: true)
-                        }
-                    }
-            } else {
-                content
-            }
+            content
         }
         .sheet(isPresented: $showFriends) {
             FriendsSheet()
@@ -626,6 +646,44 @@ struct TodayScreen: View {
         }
     }
 
+    private func spendCoinForStep(_ frame: CGRect) {
+        guard viewingToday, RewardStore.shared.spendCoinForStep() else {
+            UINotificationFeedbackGenerator().notificationOccurred(.warning)
+            return
+        }
+        CoinHaptic.drop(index: 0, total: 1)
+        let start = CGPoint(x: frame.midX, y: frame.minY + 8)
+        let target = youPortraitFrame == .zero ? stepCountFrame : youPortraitFrame
+        let end = CGPoint(x: target.midX, y: target.midY)
+        let flight = CoinFlight(id: UUID(), start: start, end: end)
+        coinFlights.append(flight)
+        if reduceMotion {
+            landCoinFlight(flight.id)
+        }
+    }
+
+    private func landCoinFlight(_ id: UUID) {
+        guard coinFlights.contains(where: { $0.id == id }) else { return }
+        coinFlights.removeAll { $0.id == id }
+        withAnimation(reduceMotion ? nil : .spring(duration: 0.28, bounce: 0.2)) {
+            portraitCatch = true
+        }
+        CoinHaptic.drop(index: 1, total: 2)
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) {
+            stepsGlow = true
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) {
+            RewardStore.shared.creditCoinStep()
+            UIImpactFeedbackGenerator(style: .soft).impactOccurred(intensity: 0.8)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.85) {
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.35)) {
+                stepsGlow = false
+                portraitCatch = false
+            }
+        }
+    }
+
     private func weekBars(chartHeight: CGFloat, showStats: Bool) -> some View {
         WeekBarChart(
             days: week.isEmpty ? WeekSteps.placeholder(length: WeekSteps.historyDays) : week,
@@ -633,6 +691,7 @@ struct TodayScreen: View {
             selected: selectedDate,
             friends: coloredWeekBars ? friendWeekMarks : [],
             rewards: showStats ? $selectedReward : nil,
+            onSpendCoin: spendCoinForStep,
             onEditGroup: { folderSheetID = $0 },
             onAddFriend: openSearch,
             onSelect: selectDay
@@ -771,8 +830,14 @@ struct TodayScreen: View {
                 showGroupSteps.toggle()
             }
         } label: {
-            StepCountLabel(text: Formatters.steps(shownSteps))
+            StepCountLabel(text: Formatters.steps(shownSteps), glow: stepsGlow)
                 .contentShape(Rectangle())
+                .shadow(color: stepsGlow ? Color.yellow.opacity(0.9) : .clear, radius: stepsGlow ? 18 : 0)
+                .background {
+                    GeometryReader { proxy in
+                        Color.clear.preference(key: StepCountFrameKey.self, value: proxy.frame(in: .named("stepsScreen")))
+                    }
+                }
         }
         .buttonStyle(.plain)
         .layoutPriority(1)
@@ -781,21 +846,35 @@ struct TodayScreen: View {
     }
 
     private var groupSteps: some View {
-        let time = viewingToday ? store.scrubDate : pastScrub
-        return LazyVGrid(columns: [GridItem(.adaptive(minimum: 132), spacing: 12, alignment: .leading)],
-                         alignment: .leading, spacing: 5) {
-            stepEntry(name: "You", steps: shownSteps, color: Palette.actual)
-            ForEach(chartFriends) { friend in
-                let sample = friend.samples.last {
-                    StepGoal.possible($0.steps) && $0.date <= (time ?? .distantFuture)
-                }
-                stepEntry(name: friend.name.isEmpty ? "Friend" : friend.name,
-                          steps: sample?.steps, color: Palette.friendColor(friend.colorIndex))
+        GroupStepColumns {
+            ForEach(groupStepRows) { row in
+                stepEntry(name: row.name, steps: row.steps, color: row.color)
             }
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 6)
-        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private var groupStepRows: [GroupStepRow] {
+        let time = viewingToday ? store.scrubDate : pastScrub
+        var rows = [GroupStepRow(id: "you", name: "You", steps: shownSteps, color: Palette.actual)]
+        for friend in chartFriends {
+            let sample = friend.samples.last {
+                StepGoal.possible($0.steps) && $0.date <= (time ?? .distantFuture)
+            }
+            rows.append(GroupStepRow(
+                id: friend.id,
+                name: friend.name.isEmpty ? "Friend" : friend.name,
+                steps: sample?.steps,
+                color: Palette.friendColor(friend.colorIndex)
+            ))
+        }
+        return rows.sorted {
+            let left = $0.steps ?? -1
+            let right = $1.steps ?? -1
+            if left != right { return left > right }
+            return $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
+        }
     }
 
     private func stepEntry(name: String, steps: Int?, color: Color) -> some View {
@@ -854,8 +933,68 @@ struct TodayScreen: View {
 
 /// The number is a 90pt thin face. “steps” is that face in bold, scaled down,
 /// and the view’s top edge is the top of the digits.
+/// Highest first, down the left column, then the next column to the right.
+private struct GroupStepColumns: Layout {
+    var minColumnWidth: CGFloat = 132
+    var columnSpacing: CGFloat = 12
+    var rowSpacing: CGFloat = 5
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let width = proposal.width ?? 0
+        let columns = columnCount(width: width, count: subviews.count)
+        let rows = rowCount(count: subviews.count, columns: columns)
+        let columnWidth = columnWidth(total: width, columns: columns)
+        let height = subviews.map { $0.sizeThatFits(ProposedViewSize(width: columnWidth, height: nil)).height }.max() ?? 0
+        let total = CGFloat(rows) * height + CGFloat(max(0, rows - 1)) * rowSpacing
+        return CGSize(width: width, height: total)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let columns = columnCount(width: bounds.width, count: subviews.count)
+        let rows = rowCount(count: subviews.count, columns: columns)
+        let columnWidth = columnWidth(total: bounds.width, columns: columns)
+        let rowHeight = subviews.map { $0.sizeThatFits(ProposedViewSize(width: columnWidth, height: nil)).height }.max() ?? 0
+        for index in subviews.indices {
+            let column = index / rows
+            let row = index % rows
+            let origin = CGPoint(
+                x: bounds.minX + CGFloat(column) * (columnWidth + columnSpacing),
+                y: bounds.minY + CGFloat(row) * (rowHeight + rowSpacing)
+            )
+            subviews[index].place(
+                at: origin,
+                proposal: ProposedViewSize(width: columnWidth, height: rowHeight)
+            )
+        }
+    }
+
+    private func columnCount(width: CGFloat, count: Int) -> Int {
+        guard count > 1, width > 0 else { return 1 }
+        let fit = Int((width + columnSpacing) / (minColumnWidth + columnSpacing))
+        return min(count, max(1, fit))
+    }
+
+    private func rowCount(count: Int, columns: Int) -> Int {
+        max(1, Int(ceil(Double(count) / Double(max(columns, 1)))))
+    }
+
+    private func columnWidth(total: CGFloat, columns: Int) -> CGFloat {
+        guard columns > 0 else { return total }
+        let gaps = CGFloat(max(0, columns - 1)) * columnSpacing
+        return max(0, (total - gaps) / CGFloat(columns))
+    }
+}
+
+private struct GroupStepRow: Identifiable {
+    var id: String
+    var name: String
+    var steps: Int?
+    var color: Color
+}
+
 private struct StepCountLabel: UIViewRepresentable {
     var text: String
+    var glow = false
 
     func makeUIView(context: Context) -> StepCountCanvas {
         let view = StepCountCanvas()
@@ -870,8 +1009,9 @@ private struct StepCountLabel: UIViewRepresentable {
     }
 
     func updateUIView(_ view: StepCountCanvas, context: Context) {
-        guard view.steps != text else { return }
+        guard view.steps != text || view.glow != glow else { return }
         view.steps = text
+        view.glow = glow
         view.invalidateIntrinsicContentSize()
         view.setNeedsDisplay()
     }
@@ -890,6 +1030,7 @@ private final class StepCountCanvas: UIView {
     var steps = "" {
         didSet { invalidateIntrinsicContentSize() }
     }
+    var glow = false
 
     private let faceSize: CGFloat = 90
     private let wordScale: CGFloat = 15 / 90
@@ -919,13 +1060,16 @@ private final class StepCountCanvas: UIView {
         ctx.scaleBy(x: 1, y: -1)
         ctx.textMatrix = .identity
 
+        if glow {
+            ctx.setShadow(offset: .zero, blur: 16, color: UIColor(red: 1, green: 0.84, blue: 0.2, alpha: 0.95).cgColor)
+        }
         let digits = NSAttributedString(string: steps, attributes: [
             .font: font,
-            .foregroundColor: UIColor.white
+            .foregroundColor: glow ? UIColor(red: 1, green: 0.86, blue: 0.28, alpha: 1) : UIColor.white
         ])
         let word = NSAttributedString(string: "steps", attributes: [
             .font: wordFace,
-            .foregroundColor: UIColor.white.withAlphaComponent(0.5)
+            .foregroundColor: glow ? UIColor(red: 1, green: 0.86, blue: 0.28, alpha: 0.8) : UIColor.white.withAlphaComponent(0.5)
         ])
         ctx.textPosition = CGPoint(x: 0, y: descent)
         CTLineDraw(CTLineCreateWithAttributedString(digits), ctx)
