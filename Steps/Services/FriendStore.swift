@@ -110,7 +110,23 @@ final class FriendStore {
     static let shared = FriendStore()
     static let friendLimit = 5
 
-    private(set) var friends: [FriendCurve] = []
+    private let milestoneNotifications = FriendMilestoneNotifications()
+    private(set) var friends: [FriendCurve] = [] {
+        didSet { checkFriendMilestones() }
+    }
+
+    private func checkFriendMilestones() {
+        guard let account = FriendCode.normalize(code) else { return }
+        let now = Date()
+        for friend in friends {
+            guard let day = reactionDays[friend.id],
+                  let reaction = day.available(at: now),
+                  saved.contains(where: { $0.code == friend.id }) else { continue }
+            milestoneNotifications.observe(friend, account: account, day: day.key,
+                                           interval: day.interval, reaction: reaction, now: now)
+        }
+    }
+
     private struct ReactionDay {
         let key: String
         let interval: Range<Date>
